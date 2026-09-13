@@ -32,6 +32,13 @@ async function writeSkill(
   await writeFile(join(dir, name, "SKILL.md"), text);
 }
 
+async function exists(p: string): Promise<boolean> {
+  return readFile(p, "utf8").then(
+    () => true,
+    () => false,
+  );
+}
+
 test("parse keeps dirname fallback, one-line collapsed description, meta bag", () => {
   const s = parseSkillFile(
     "fallback-name",
@@ -151,6 +158,84 @@ test("an overlay skill's pointer names ITS root, never the seed root", async () 
   assert.ok(!seeded.includes("[read "), seeded);
 });
 
+test("a frontmatter name that differs from its directory still points at the real file", async () => {
+  const r = await root();
+  const overlay = join(r, "ov1");
+  await writeSkill(
+    overlay,
+    "real-dir-name",
+    `---\nname: fm-name\ndescription: d\n---\nbody`,
+  );
+  const skills = await loadSkills("no-such-dir", r, [overlay]);
+  const index = renderSkillsIndex(skills, { maxChars: 100_000 });
+  const line = index.split("\n").find((l) => l.startsWith("- fm-name: ")) ?? "";
+  // The pointer is the directory we READ, not the map key joined back on.
+  const real = join(overlay, "real-dir-name", "SKILL.md");
+  assert.ok(line.includes(`[read ${real}]`), line);
+  assert.equal(await exists(real), true);
+  // The reconstructed-from-name path the loader used to invent does not exist.
+  const invented = join(overlay, "fm-name", "SKILL.md");
+  assert.equal(await exists(invented), false);
+  assert.ok(!line.includes(invented), line);
+  // The overlay ROOT is still what the header names, not the skill's own dir.
+  assert.ok(
+    (index.split("\n")[0] ?? "").includes(`; overlays: ${overlay})`),
+    index.split("\n")[0],
+  );
+});
+
+test("the overflow line cannot misdirect an overlay skill into the seed root", async () => {
+  const r = await root();
+  const dir = join(r, "skills");
+  const overlay = join(r, "overlay");
+  for (let i = 0; i < 60; i += 1)
+    await writeSkill(
+      dir,
+      `zz-${String(i).padStart(2, "0")}`,
+      `---\ndescription: d${i}\n---\nb`,
+    );
+  // Sorts last, so the char cap pushes it into the overflow count.
+  await writeSkill(
+    overlay,
+    "zzz-overlay",
+    `---\ndescription: overlay body here\n---\nb`,
+  );
+  const skills = await loadSkills("no-such-dir", r, [dir, overlay]);
+  const index = renderSkillsIndex(skills, { maxEntries: 1000, maxChars: 2000 });
+  const lines = index.split("\n");
+  const header = lines[0] ?? "";
+  const last = lines[lines.length - 1] ?? "";
+  assert.ok(
+    !lines.some((l) => l.startsWith("- zzz-overlay: ")),
+    `the overlay skill lost the detail budget: ${last}`,
+  );
+  assert.match(last, /^\- \.\.\. \(\+\d+ more: /, last);
+  // Listed in the roster, inside the overflow count, and NOT sent to the seed
+  // root: the line points at the roots the header names, one of which is the
+  // overlay root that actually holds this body.
+  assert.ok(index.includes("zzz-overlay"));
+  assert.ok(!last.includes(skillsSeedDir()), last);
+  assert.ok(header.includes(`, ${overlay})`), header);
+  assert.equal(await exists(join(overlay, "zzz-overlay", "SKILL.md")), true);
+  assert.equal(await exists(join(skillsSeedDir(), "zzz-overlay", "SKILL.md")), false);
+});
+
+test("parse strips one pair of surrounding YAML quotes", () => {
+  const quoted = parseSkillFile(
+    "x",
+    `---\nname: "fm-name"\ndescription: "Use when X: really"\n---\nb`,
+  );
+  assert.equal(quoted.name, "fm-name");
+  assert.equal(quoted.description, "Use when X: really");
+  const single = parseSkillFile("y", `---\ndescription: 'one two'\n---\nb`);
+  assert.equal(single.description, "one two");
+  // Unbalanced or interior quotes are content, not syntax.
+  const unbalanced = parseSkillFile("z", `---\ndescription: "dangling\n---\nb`);
+  assert.equal(unbalanced.description, '"dangling');
+  const interior = parseSkillFile("w", `---\ndescription: a "b" c\n---\nb`);
+  assert.equal(interior.description, 'a "b" c');
+});
+
 test("index names every skill in the roster, details capped by entries and chars", async () => {
   const r = await root();
   const dir = join(r, "skills");
@@ -197,16 +282,18 @@ test("index names every skill in the roster, details capped by entries and chars
     details.map((line) => line.slice(2, line.indexOf(": "))),
     names.slice(0, details.length),
   );
-  // The overflow line is actionable: a count, a list command, and a path.
+  // The overflow line is actionable: a count, the roster it points back at, and
+  // the per-skill relative path. It names NO root, because every fixture skill
+  // here lives in the overlay root and hard-coding the seed root misdirected
+  // every name it covered.
+  const last = lines[lines.length - 1] ?? "";
   const overflow =
-    /- \.\.\. \(\+(\d+) more: ls (.+), then read \2\/<name>\/SKILL\.md\)$/.exec(
-      lines[lines.length - 1] ?? "",
+    /- \.\.\. \(\+(\d+) more: see the roster above, then read <name>\/SKILL\.md under a root named in the header\)$/.exec(
+      last,
     );
-  assert.ok(
-    overflow,
-    `actionable overflow line, got: ${lines[lines.length - 1]}`,
-  );
-  assert.equal(overflow[2], skillsSeedDir());
+  assert.ok(overflow, `actionable overflow line, got: ${last}`);
+  assert.ok(!last.includes(skillsSeedDir()), last);
+  assert.ok(!last.includes(dir), last);
   // Every name is either a detail line or inside the stated overflow count —
   // the tail the detail cap dropped is exactly the tail the line admits to.
   assert.equal(details.length + Number(overflow[1]), total);
@@ -262,7 +349,10 @@ test("a tiny char budget still names every skill and states where the bodies are
   assert.ok(roster.includes("alpha") && roster.includes("zeta"));
   // No detail line fits at all under this budget, and that is stated, not hidden.
   assert.ok(!lines.some((line) => line.startsWith("- zeta:")));
-  assert.match(index, /- \.\.\. \(\+2 more: ls .+, then read .+\/SKILL\.md\)$/);
+  assert.match(
+    index,
+    /- \.\.\. \(\+2 more: see the roster above, then read .+\)$/,
+  );
   // Ceiling, stated rather than implied: the header, the whole roster and the
   // overflow line are always emitted and roster names are never truncated (the
   // roster IS the completeness guarantee), so ONE name longer than the entire
@@ -286,33 +376,61 @@ test("a tiny char budget still names every skill and states where the bodies are
   );
 });
 
-test("a token-heavy description is emitted whole, never sliced mid-token", () => {
+test("a token-heavy description is bounded, cut visibly", () => {
   const token = `https://example.com/${"a".repeat(120)}`;
   const index = renderSkillsIndex(
     new Map([["u", { name: "u", description: token, body: "", meta: {} }]]),
     { maxEntries: 10 },
   );
   const line = index.split("\n").at(-1) ?? "";
-  // Nothing was truncated, so there is no ellipsis and no sliced literal.
-  assert.equal(line, `- u: ${token}`);
-  // An oversized token cannot push the index past the cap either: the line is
-  // dropped into the overflow count, never sliced.
-  const huge = renderSkillsIndex(
+  const rendered = line.slice(line.indexOf(": ") + 2);
+  // Bounded, with a visible cut. Emitting the token whole enforces no ceiling
+  // at all, which is what the doc comment used to claim.
+  assert.equal(rendered, `${token.slice(0, 99)}…`);
+  assert.ok(rendered.length <= 100, `rendered ${rendered.length} <= 100`);
+  assert.ok(rendered.endsWith("…"), rendered);
+});
+
+test("a space beyond the window still bounds the line and spares the next lines", () => {
+  // The only input that tells "bound the window" from "return the first
+  // token": no space INSIDE the window, a space beyond it. A single-token
+  // description renders identically under both readings and proves nothing.
+  const late = `${"x".repeat(120)} tail words here`;
+  const index = renderSkillsIndex(
+    new Map([
+      ["late", { name: "late", description: late, body: "", meta: {} }],
+    ]),
+    { maxEntries: 10 },
+  );
+  const line = index.split("\n").at(-1) ?? "";
+  const rendered = line.slice(line.indexOf(": ") + 2);
+  assert.equal(rendered, `${"x".repeat(99)}…`);
+  assert.ok(rendered.length <= 100, `rendered ${rendered.length} <= 100`);
+  // And one pathological description cannot delete the lines behind it.
+  const many = renderSkillsIndex(
     new Map([
       [
-        "u",
+        "a-path",
         {
-          name: "u",
-          description: `x${"y".repeat(9000)}`,
+          name: "a-path",
+          description: `${"x".repeat(9000)} tail`,
           body: "",
           meta: {},
         },
       ],
+      ["b-fine", { name: "b-fine", description: "fine", body: "", meta: {} }],
+      ["c-fine", { name: "c-fine", description: "fine", body: "", meta: {} }],
     ]),
     { maxEntries: 10 },
   );
-  assert.ok(huge.length <= DEFAULT_MAX_CHARS, `index ${huge.length}`);
-  assert.ok(!huge.includes("- u:"));
+  const details = many
+    .split("\n")
+    .filter((l) => l.startsWith("- ") && !l.startsWith("- ..."));
+  assert.deepEqual(
+    details.map((l) => l.slice(2, l.indexOf(": "))),
+    ["a-path", "b-fine", "c-fine"],
+  );
+  assert.ok(many.length <= DEFAULT_MAX_CHARS, `index ${many.length}`);
 });
 
 test("partial options keep the other field's default: maxEntries alone still bounds chars", () => {

@@ -30,10 +30,13 @@ export interface Skill {
   description: string;
   body: string;
   meta: Record<string, unknown>;
-  /** Directory this skill was loaded from, so its body is
-   *  `<dir>/<name>/SKILL.md`. Absent only on a hand-built Skill; the loader
-   *  always sets it, which is what lets the index point at a user or project
-   *  overlay root rather than assuming the seed root. */
+  /** Directory this skill's `SKILL.md` was actually read from: the root joined
+   *  with the DIRECTORY-ENTRY name, never the frontmatter name (the two differ
+   *  for the repo's own duplicate-name fixtures). So the body is
+   *  `<dir>/SKILL.md`, not `<dir>/<name>/SKILL.md>`. Absent only on a hand-built
+   *  Skill; the loader always sets it, which is what lets the index point at a
+   *  real file in the seed, user or project root instead of rebuilding a path
+   *  out of the map key and hoping the basename matches. */
   dir?: string;
 }
 
@@ -100,6 +103,14 @@ export function parseSkillFile(dirName: string, text: string): Skill {
       }
       value = block.join(" ").trim();
     }
+    // YAML quoting is syntax, not content: `description: "Use when X"` must not
+    // render its quote characters into the index line. One matching pair only.
+    if (
+      value.length >= 2 &&
+      (value[0] === '"' || value[0] === "'") &&
+      value[value.length - 1] === value[0]
+    )
+      value = value.slice(1, -1);
     if (key === "name") {
       if (value !== "") skill.name = value;
     } else if (key === "description") {
@@ -148,7 +159,9 @@ async function loadSkillsDir(
     try {
       const text = await readFile(join(dir, name, "SKILL.md"), "utf8");
       const skill = parseSkillFile(name, text);
-      skill.dir = dir;
+      // The directory we READ, not the one the map key implies: frontmatter
+      // `name` may differ from the directory-entry name.
+      skill.dir = join(dir, name);
       // Two directories inside ONE root resolving to the same name is a load-time
       // loss, not the intended later-root-wins override: say so. Overrides across
       // roots stay silent, they are the documented overlay behaviour.
@@ -182,17 +195,17 @@ export async function loadSkills(
 }
 
 /** Word-boundary cut with a visible ellipsis, never a silent mid-word slice.
- *  A window holding no space at all is a single token — a URL, a hash, an
- *  identifier — and is returned WHOLE: an ellipsis-marked slice of a token
- *  reads as if the token ended there. Nothing is truncated in that case, so
- *  there is no ellipsis to keep. The caller's char budget bounds the line, and
- *  a line that does not fit is dropped from the detail lines, not sliced. */
+ *  The result is NEVER longer than `max`: a window holding no space at all is a
+ *  single token — a URL, a hash, an identifier — and the TOKEN ITSELF is cut.
+ *  Returning the token whole would enforce no ceiling at all, and one unbounded
+ *  line is what deletes every detail line behind it. The ellipsis marks the cut
+ *  either way, so a sliced token never reads as a complete one. The caller's
+ *  budget then decides whether the bounded line fits at all. */
 function truncateAtWord(text: string, max: number): string {
   if (text.length <= max) return text;
   const cut = text.slice(0, max - 1);
   const space = cut.lastIndexOf(" ");
-  if (space <= 0) return text;
-  return `${cut.slice(0, space).trimEnd()}…`;
+  return `${(space > 0 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
 /** Complete alphabetical roster, wrapped: every name, always, at any count. */
@@ -215,8 +228,9 @@ function renderRoster(names: string[]): string {
 /** Capped index block for the system prompt: header naming the bodies root (and
  *  defining the `/skill <name>` shorthand the skill bodies use), an alphabetical
  *  roster naming EVERY skill, then `- <name>: <description>` detail lines while
- *  the char budget lasts. Overflow collapses to one line naming the count, a
- *  list command, and the per-skill path, so its remainder stays reachable.
+ *  the char budget lasts. Overflow collapses to one line naming the count and
+ *  pointing back at the roster and the header's roots, so its remainder stays
+ *  reachable without asserting a root that is wrong for some of those names.
  *
  *  Ceiling, stated rather than implied: the header, the roster and the overflow
  *  line are always emitted, and roster names are never truncated because the
@@ -224,8 +238,14 @@ function renderRoster(names: string[]): string {
  *  `maxChars` the index exceeds it by exactly that much (one 300-char name with
  *  `maxChars: 200` yields ~480); only the detail lines are bounded by the caps.
  *
- *  A skill whose load-time `dir` differs from `bodiesRoot` — a user or project
- *  overlay skill — names its own `SKILL.md` on its detail line, and its root is
+ *  Every emitted detail line is bounded: the description is capped at
+ *  RENDER_DESC_CHARS whatever shape it takes, and a line too long to fit even
+ *  alone in the remaining budget is skipped rather than allowed to evict the
+ *  lines behind it (its name still appears in the roster and the overflow
+ *  count). `break` fires only where the budget itself is the binding limit.
+ *
+ *  A skill whose load-time `dir` is not under `bodiesRoot` — a user or project
+ *  overlay skill — names its real `SKILL.md` on its detail line, and its root is
  *  named in the header, so no pointer sends the model to the seed root for a
  *  body that is not there. Bodies never appear here. */
 export function renderSkillsIndex(
@@ -241,20 +261,27 @@ export function renderSkillsIndex(
   // of a pointer the model can actually resolve.
   const root = opts.bodiesRoot ?? skillsSeedDir();
   const names = [...skills.keys()].sort((a, b) => (a < b ? -1 : 1));
-  const overlays = [
-    ...new Set(
-      [...skills.values()]
-        .map((s) => s.dir)
-        .filter((d): d is string => d !== undefined && d !== root),
-    ),
-  ];
+  // A skill's `dir` is its own directory, so its ROOT is one level up: the
+  // overlay list names roots, matching the header's `<root>/<name>/SKILL.md`
+  // convention.
+  const overlayRoots = new Set(
+    [...skills.values()]
+      .map((s) => s.dir)
+      .filter((d): d is string => d !== undefined)
+      .map((d) => dirname(d)),
+  );
+  overlayRoots.delete(root);
+  const overlays = [...overlayRoots];
   const overlayNote =
     overlays.length > 0 ? `; overlays: ${overlays.join(", ")}` : "";
   const header = `## Skills (${names.length}) — bodies: ${root}/<name>/SKILL.md (\`/skill <name>\` = read that file${overlayNote})`;
   if (names.length === 0) return header;
   const roster = renderRoster(names);
+  // Root-agnostic on purpose: the names covered here may live in the seed root
+  // or in an overlay, so asserting either one would misdirect the other half.
+  // The header already lists every root, so point at that list.
   const overflow = (n: number): string =>
-    `- ... (+${n} more: ls ${root}, then read ${root}/<name>/SKILL.md)`;
+    `- ... (+${n} more: see the roster above, then read <name>/SKILL.md under a root named in the header)`;
   const lines: string[] = [header, roster];
   let used = header.length + 1 + roster.length;
   let shown = 0;
@@ -263,14 +290,20 @@ export function renderSkillsIndex(
     const skill = skills.get(name);
     const desc = skill?.description ?? "";
     const own =
-      skill?.dir !== undefined && skill.dir !== root
-        ? ` [read ${join(skill.dir, name, "SKILL.md")}]`
+      skill?.dir !== undefined && dirname(skill.dir) !== root
+        ? ` [read ${join(skill.dir, "SKILL.md")}]`
         : "";
     const line = `- ${name}: ${truncateAtWord(desc, RENDER_DESC_CHARS)}${own}`;
     // Reserve the overflow line's length, so appending it cannot overshoot.
     const rest = names.length - shown - 1;
     const reserve = rest > 0 ? 1 + overflow(rest).length : 0;
-    if (used + 1 + line.length + reserve > maxChars) break;
+    if (used + 1 + line.length + reserve > maxChars) {
+      // A line too long to fit even alone in the remaining budget would evict
+      // every line behind it, so skip it (the name still appears in the roster
+      // and the overflow count); `break` is for the budget itself binding.
+      if (used + 1 + line.length > maxChars) continue;
+      break;
+    }
     lines.push(line);
     used += 1 + line.length;
     shown += 1;
