@@ -16,6 +16,7 @@ export const SLASH_COMMANDS = [
   "/switch",
   "/savings",
   "/theme",
+  "/skill",
 ] as const;
 
 export interface ExtCommandContext {
@@ -72,6 +73,7 @@ export function helpText(extra?: ExtCommandTable): string {
     "/switch <id> — move the pointer to another branch",
     "/savings — optimizer totals from the ledger",
     "/theme [auto|dark|light] — show or set the theme mode",
+    "/skill <name> — print one skill body on demand (bodies never auto-inject)",
   ];
   if (extra) {
     for (const [name, rec] of [...extra.entries()].sort((a, b) =>
@@ -88,6 +90,9 @@ export interface CommandDeps {
   ledgerPath?: string;
   themeMode: () => ThemeMode;
   setThemeMode: (mode: ThemeMode) => void;
+  /** Skill-body reader, wired to the frozen session snapshot. Bodies are
+   *  returned only on explicit `/skill <name>` demand, never injected. */
+  readSkill?: (name: string) => Promise<string | null>;
 }
 
 /** Run a parsed slash command. Validates everything BEFORE touching the log, so
@@ -165,6 +170,15 @@ export async function runLocal(
         throw new CommandError("usage: /theme [auto|dark|light]");
       deps.setThemeMode(want);
       return { output: `theme ${want}`, quit: false };
+    }
+    case "/skill": {
+      if (cmd.args.length !== 1 || !cmd.args[0])
+        throw new CommandError("usage: /skill <name>");
+      if (!deps.readSkill) throw new CommandError("/skill: no skills loaded");
+      const name = cmd.args[0];
+      const body = await deps.readSkill(name);
+      if (body === null) throw new CommandError(`/skill: unknown skill ${name}`);
+      return { output: body, quit: false };
     }
     default: {
       if (extra) {
