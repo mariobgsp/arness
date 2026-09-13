@@ -24,6 +24,7 @@ import {
 } from "./optimizer/report.ts";
 import { createOpenAIProvider } from "./providers/openai.ts";
 import { startMcpServers, stopMcpServers } from "./capabilities/mcp.ts";
+import { startLspServers, stopLspServers } from "./capabilities/lsp.ts";
 import { bashTool } from "./tools/bash.ts";
 import { editTool, readTool, writeTool } from "./tools/fs.ts";
 import { ToolRegistry } from "./tools/registry.ts";
@@ -240,8 +241,10 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
   // Acquired inside the try: if a future edit lets startMcpServers throw after
   // server 1 spawned, the finally still stops it instead of orphaning it.
   let mcp: Awaited<ReturnType<typeof startMcpServers>> | undefined;
+  let lsp: Awaited<ReturnType<typeof startLspServers>> | undefined;
   try {
     mcp = await startMcpServers(cfg.mcp, registry);
+    lsp = await startLspServers(cfg.lsp, registry);
     return await startTui(
       {
         session,
@@ -259,6 +262,7 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
       { debug: cli.debug, verbose: cli.debug },
     );
   } finally {
+    if (lsp !== undefined) await stopLspServers(lsp);
     if (mcp !== undefined) await stopMcpServers(mcp);
   }
 }
@@ -281,12 +285,14 @@ async function runPrint(
   });
   const registry = buildRegistry();
   const mcp = await startMcpServers(cfg.mcp, registry);
+  const lsp = await startLspServers(cfg.lsp, registry);
   const tools = registry
     .specs()
     .map((t) => t.name)
     .join(", ");
 
   if (cli.dryRun) {
+    await stopLspServers(lsp);
     await stopMcpServers(mcp);
     await session.appendEvent("user_message", { text: prompt });
     const { request, report } = buildRequest(
@@ -407,6 +413,7 @@ async function runPrint(
       out.stop();
       status.stop();
       process.off("SIGINT", onSigint);
+      await stopLspServers(lsp);
       await stopMcpServers(mcp);
     },
   );

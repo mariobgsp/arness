@@ -33,6 +33,7 @@ export interface OptimizerConfig {
 
 export interface ArnessConfig {
   mcp: McpConfig;
+  lsp: LspConfig;
   model: string;
   provider: string;
   baseUrl: string;
@@ -74,10 +75,25 @@ export interface McpConfig {
   servers: Record<string, McpServerConfig>;
 }
 
+export interface LspServerConfig {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  /** Overrides the default idle shutdown only. Null = default. */
+  idleMs: number | null;
+  disabled: boolean;
+}
+
+export interface LspConfig {
+  servers: Record<string, LspServerConfig>;
+  defaultIdleMs?: number | null;
+}
+
 export class ConfigError extends Error {}
 
 const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
   mcp: { servers: {} },
+  lsp: { servers: {}, defaultIdleMs: null },
   model: "deepseek/deepseek-v4-flash",
   provider: "openai",
   baseUrl: "http://127.0.0.1:20128/v1",
@@ -139,6 +155,10 @@ function mergeFile(
     theme: { ...base.theme },
     modelLimits: { ...base.modelLimits },
     mcp: { servers: { ...base.mcp.servers } },
+    lsp: {
+      servers: { ...base.lsp.servers },
+      defaultIdleMs: base.lsp.defaultIdleMs,
+    },
   };
   const str = (key: "model" | "provider" | "baseUrl" | "apiKey"): void => {
     const v = raw[key];
@@ -255,6 +275,71 @@ function mergeFile(
           disabled,
         };
       }
+    }
+  }
+  if (raw.lsp !== undefined) {
+    if (!isRecord(raw.lsp))
+      throw new ConfigError(`bad config ${path}: "lsp" must be an object`);
+    if (raw.lsp.servers !== undefined) {
+      if (!isRecord(raw.lsp.servers))
+        throw new ConfigError(
+          `bad config ${path}: "lsp.servers" must be an object`,
+        );
+      for (const [server, entry] of Object.entries(raw.lsp.servers)) {
+        if (!isRecord(entry))
+          throw new ConfigError(
+            `bad config ${path}: "lsp.servers["${server}"]" must be an object`,
+          );
+        if (typeof entry.command !== "string" || entry.command === "")
+          throw new ConfigError(
+            `bad config ${path}: "lsp.servers["${server}"].command" must be a non-empty string`,
+          );
+        const args = entry.args ?? [];
+        if (!Array.isArray(args) || !args.every((a) => typeof a === "string"))
+          throw new ConfigError(
+            `bad config ${path}: "lsp.servers["${server}"].args" must be an array of strings`,
+          );
+        const env = entry.env ?? {};
+        if (
+          !isRecord(env) ||
+          !Object.values(env).every((v) => typeof v === "string")
+        )
+          throw new ConfigError(
+            `bad config ${path}: "lsp.servers["${server}"].env" must be a string map`,
+          );
+        const idleMs = entry.idleMs ?? null;
+        if (idleMs !== null && typeof idleMs !== "number")
+          throw new ConfigError(
+            `bad config ${path}: "lsp.servers["${server}"].idleMs" must be a number`,
+          );
+        if (idleMs !== null && (!Number.isFinite(idleMs) || idleMs <= 0))
+          throw new ConfigError(
+            `bad config ${path}: "lsp.servers["${server}"].idleMs" must be a positive finite number`,
+          );
+        const disabled = entry.disabled ?? false;
+        if (typeof disabled !== "boolean")
+          throw new ConfigError(
+            `bad config ${path}: "lsp.servers["${server}"].disabled" must be a boolean`,
+          );
+        out.lsp.servers[server] = {
+          command: entry.command,
+          args: [...args],
+          env: { ...(env as Record<string, string>) },
+          idleMs,
+          disabled,
+        };
+      }
+    }
+    if (raw.lsp.defaultIdleMs !== undefined && raw.lsp.defaultIdleMs !== null) {
+      if (typeof raw.lsp.defaultIdleMs !== "number")
+        throw new ConfigError(
+          `bad config ${path}: "lsp.defaultIdleMs" must be a number`,
+        );
+      if (!Number.isFinite(raw.lsp.defaultIdleMs) || raw.lsp.defaultIdleMs <= 0)
+        throw new ConfigError(
+          `bad config ${path}: "lsp.defaultIdleMs" must be a positive finite number`,
+        );
+      out.lsp.defaultIdleMs = raw.lsp.defaultIdleMs;
     }
   }
   if (raw.theme !== undefined) {
