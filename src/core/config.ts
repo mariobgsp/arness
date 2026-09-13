@@ -36,6 +36,7 @@ export interface ArnessConfig {
   agents: AgentsConfig;
   skills: SkillsConfig;
   memory: MemoryConfig;
+  todo: TodoConfig;
   mcp: McpConfig;
   lsp: LspConfig;
   model: string;
@@ -98,6 +99,15 @@ export interface MemoryAdoptConfig {
   name: string;
   path: string;
   mode: "read" | "readwrite";
+}
+
+/** Opt-in discipline for the todo capability. Off by default: a plain run
+ *  registers no guard tools and vetoes nothing, so its tool list and prompt are
+ *  byte-identical to one without this section. */
+export interface TodoConfig {
+  /** Refuse the first mutating tool call of a turn until a todo list exists, and
+   *  register the `crew_open`/`crew_close` close-out bracket. */
+  guard: boolean;
 }
 
 export interface MemoryConfig {
@@ -164,6 +174,7 @@ const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
     userCap: 1375,
     adopt: [],
   },
+  todo: { guard: false },
   mcp: { servers: {} },
   lsp: { servers: {}, defaultIdleMs: null },
   model: "deepseek/deepseek-v4-flash",
@@ -229,6 +240,7 @@ function mergeFile(
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
+    todo: { ...base.todo },
     modelLimits: { ...base.modelLimits },
     mcp: { servers: { ...base.mcp.servers } },
     lsp: {
@@ -551,6 +563,18 @@ function mergeFile(
       }
     }
   }
+  if (raw.todo !== undefined) {
+    if (!isRecord(raw.todo))
+      throw new ConfigError(`bad config ${path}: "todo" must be an object`);
+    const g = raw.todo.guard;
+    if (g !== undefined) {
+      if (typeof g !== "boolean")
+        throw new ConfigError(
+          `bad config ${path}: "todo.guard" must be a boolean`,
+        );
+      out.todo.guard = g;
+    }
+  }
   if (raw.theme !== undefined) {
     if (!isRecord(raw.theme))
       throw new ConfigError(`bad config ${path}: "theme" must be an object`);
@@ -579,6 +603,7 @@ function applyEnv(
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
+    todo: { ...base.todo },
   };
   if (env.ARNESS_SEARCH_PROVIDER)
     out.search.provider = env.ARNESS_SEARCH_PROVIDER;
@@ -624,6 +649,7 @@ function applyEnv(
       throw new ConfigError(`bad env ARNESS_USER_MEMORY_CAP: not a number`);
     out.memory.userCap = n;
   }
+  if (env.ARNESS_TODO_GUARD) out.todo.guard = env.ARNESS_TODO_GUARD === "1";
   return out;
 }
 
@@ -644,6 +670,7 @@ export async function loadConfig(
     optimizer: { ...DEFAULTS.optimizer },
     notices: { ...DEFAULTS.notices },
     theme: { ...DEFAULTS.theme },
+    todo: { ...DEFAULTS.todo },
     modelLimits: { ...DEFAULTS.modelLimits },
     ...dirs,
     cwd,
