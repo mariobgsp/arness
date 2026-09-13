@@ -2,7 +2,6 @@
 name: tdd
 description: Test-driven development. Use when the user wants to build features or fix bugs test-first, mentions "red-green-refactor", or wants integration tests.
 sidecars: [tests.md, mocking.md]
-slashOrig: [/code-review]
 ---
 
 # Test-Driven Development
