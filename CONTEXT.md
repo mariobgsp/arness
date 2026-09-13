@@ -107,7 +107,7 @@ harness. Extensions exist for your additions, and for third-party integration la
     Two consequences: the provider stream callback must expose a first-token timestamp
     and per-delta sizes, and **there is exactly one `chars/4` estimator in the
     codebase** — the optimizer and the counter share it or the numbers will disagree.
-12. **Cache behaviour is diagnosed in token counts, never as a boolean.** Every turn
+11. **Cache behaviour is diagnosed in token counts, never as a boolean.** Every turn
     records how many prompt tokens missed the cache and how many had to be re-read,
     and whether the system head changed (our fault) or the prefix was evicted (the
     provider's TTL). An in-transcript notice reports the cost — `4,082 tokens re-read`
@@ -115,7 +115,7 @@ harness. Extensions exist for your additions, and for third-party integration la
     the ledger records the miss regardless, so `/savings` can total it. Note the
     ceiling: the newest tokens can never be cached, so 100% is unreachable and a low
     aggregate usually means short sessions, not a broken prefix.
-11. **Zero foreign references.** No code, config, default, runtime path, identifier,
+12. **Zero foreign references.** No code, config, default, runtime path, identifier,
     user-facing string or document in this repository names another harness. A guard
     (`scripts/check-names.mjs`) fails the repo if one appears. Decisions here are
     stated on their own reasoning, never on "the other one does X".
