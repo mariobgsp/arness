@@ -284,7 +284,8 @@ export async function ledgerSignals(
   }
   let previous: LedgerRow | null = null;
   for (const row of rows)
-    if (row.sessionId === sessionId && row.branchId === branchId) previous = row;
+    if (row.sessionId === sessionId && row.branchId === branchId)
+      previous = row;
   return {
     ratio: input > 0 ? est / input : DEFAULT_ESTIMATE_RATIO,
     previous,
@@ -330,7 +331,8 @@ export function summarize(
     s.reasoning += row.reasoning;
     s.cachedRead += row.cachedRead;
     s.cacheWrite += row.cacheWrite;
-    s.missedTokens += row.missedTokens ?? Math.max(0, row.input - row.cachedRead);
+    s.missedTokens +=
+      row.missedTokens ?? Math.max(0, row.input - row.cachedRead);
     s.rereadTokens += row.rereadTokens ?? 0;
     if (row.cacheMiss) s.cacheMisses += 1;
     s.rtkBytesBefore += row.rtk?.bytesBefore ?? 0;
