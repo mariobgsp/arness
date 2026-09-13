@@ -104,7 +104,12 @@ export function parseStore(text: string, target: MemoryTarget): MemoryEntry[] {
         : null;
     })();
     const cleaned = (
-      provenance ? body.slice(0, body.findLastIndex((l) => l.trim() !== "")) : body
+      provenance
+        ? body.slice(
+            0,
+            body.findLastIndex((l) => l.trim() !== ""),
+          )
+        : body
     )
       .join("\n")
       .trim();
@@ -149,10 +154,7 @@ export function storeChars(entries: readonly MemoryEntry[]): number {
   return renderStore(entries).length;
 }
 
-function findEntry(
-  entries: readonly MemoryEntry[],
-  title: string,
-): number {
+function findEntry(entries: readonly MemoryEntry[], title: string): number {
   const needle = title.trim().toLowerCase();
   return entries.findIndex((e) => e.title.trim().toLowerCase() === needle);
 }
@@ -164,7 +166,9 @@ function isDuplicate(
 ): boolean {
   const t = oneLine(text);
   return entries.some(
-    (e) => oneLine(e.text) === t && e.title.trim().toLowerCase() === title.trim().toLowerCase(),
+    (e) =>
+      oneLine(e.text) === t &&
+      e.title.trim().toLowerCase() === title.trim().toLowerCase(),
   );
 }
 
@@ -203,11 +207,13 @@ export function replaceEntry(
   provenance: MemoryProvenance,
 ): MemoryMutation {
   const title = typeof args.title === "string" ? args.title.trim() : "";
-  if (title === "") return { entries: [...entries], error: "title is required" };
+  if (title === "")
+    return { entries: [...entries], error: "title is required" };
   const text = typeof args.text === "string" ? args.text.trim() : "";
   if (text === "") return { entries: [...entries], error: "text is required" };
   const idx = findEntry(entries, title);
-  if (idx < 0) return { entries: [...entries], error: `no entry titled "${title}"` };
+  if (idx < 0)
+    return { entries: [...entries], error: `no entry titled "${title}"` };
   const next = [...entries];
   next[idx] = { target, title: next[idx]?.title ?? title, text, provenance };
   return { entries: next, note: `replaced ${target}:${title}` };
@@ -218,9 +224,11 @@ export function removeEntry(
   args: Record<string, unknown>,
 ): MemoryMutation {
   const title = typeof args.title === "string" ? args.title.trim() : "";
-  if (title === "") return { entries: [...entries], error: "title is required" };
+  if (title === "")
+    return { entries: [...entries], error: "title is required" };
   const idx = findEntry(entries, title);
-  if (idx < 0) return { entries: [...entries], error: `no entry titled "${title}"` };
+  if (idx < 0)
+    return { entries: [...entries], error: `no entry titled "${title}"` };
   const next = [...entries];
   next.splice(idx, 1);
   return { entries: next, note: `removed "${title}"` };
@@ -237,7 +245,9 @@ export function renderEntries(
     const prov = e.provenance
       ? ` (${e.provenance.tool} ${e.provenance.session}/${e.provenance.branch})`
       : "";
-    lines.push(`  [${e.title === "" ? "(untitled)" : e.title}] ${oneLine(e.text)}${prov}`);
+    lines.push(
+      `  [${e.title === "" ? "(untitled)" : e.title}] ${oneLine(e.text)}${prov}`,
+    );
   }
   return lines.join("\n");
 }
@@ -245,9 +255,7 @@ export function renderEntries(
 /** The frozen inject block. Deterministic order (memory, then user, file
  *  order), one line per fact, clamped to the token budget with a visible
  *  marker rather than a silent cut. */
-export function renderMemoryBlock(
-  entries: readonly MemoryEntry[],
-): string {
+export function renderMemoryBlock(entries: readonly MemoryEntry[]): string {
   if (entries.length === 0) return "";
   const header = `## Memory (${entries.length} facts)`;
   const lines = [header];
@@ -305,7 +313,8 @@ function schema(
 const TARGET_PROP = {
   type: "string",
   enum: [...MEMORY_TARGETS],
-  description: "memory = environment/conventions/lessons, user = who the user is",
+  description:
+    "memory = environment/conventions/lessons, user = who the user is",
 };
 
 export async function startMemoryCapability(
@@ -321,7 +330,10 @@ export async function startMemoryCapability(
   const state: Record<MemoryTarget, MemoryEntry[]> = { memory: [], user: [] };
   /** Last content we read or wrote per target. null = unreadable (an error,
    *  never treated as an empty store). */
-  const baseline: Record<MemoryTarget, string | null> = { memory: "", user: "" };
+  const baseline: Record<MemoryTarget, string | null> = {
+    memory: "",
+    user: "",
+  };
   let loadError: string | null = null;
   let failures = 0;
 
@@ -417,7 +429,8 @@ export async function startMemoryCapability(
     ) => MemoryMutation,
   ): Promise<ToolOutcome> {
     const blocked = guard();
-    if (blocked !== null) return { ok: false, output: `memory failed: ${blocked}` };
+    if (blocked !== null)
+      return { ok: false, output: `memory failed: ${blocked}` };
     const drifted = await drift(target);
     if (drifted !== null) {
       failures += 1;
@@ -488,15 +501,24 @@ export async function startMemoryCapability(
       parameters: schema(
         {
           target: TARGET_PROP,
-          title: { type: "string", description: "short label, unique within the target" },
-          text: { type: "string", description: "the fact, one or two sentences" },
+          title: {
+            type: "string",
+            description: "short label, unique within the target",
+          },
+          text: {
+            type: "string",
+            description: "the fact, one or two sentences",
+          },
         },
         ["target", "text"],
       ) as never,
       run: async (args) => {
         const target = parseTarget(args.target);
         if (target === null)
-          return { ok: false, output: `memory failed: target must be ${MEMORY_TARGETS.join("|")}` };
+          return {
+            ok: false,
+            output: `memory failed: target must be ${MEMORY_TARGETS.join("|")}`,
+          };
         return mutate(target, "memory_add", (entries, prov) =>
           addEntry(entries, args, target, prov),
         );
@@ -510,7 +532,10 @@ export async function startMemoryCapability(
       parameters: schema(
         {
           target: TARGET_PROP,
-          title: { type: "string", description: "title of the entry to replace" },
+          title: {
+            type: "string",
+            description: "title of the entry to replace",
+          },
           text: { type: "string", description: "the new text" },
         },
         ["target", "title", "text"],
@@ -518,7 +543,10 @@ export async function startMemoryCapability(
       run: async (args) => {
         const target = parseTarget(args.target);
         if (target === null)
-          return { ok: false, output: `memory failed: target must be ${MEMORY_TARGETS.join("|")}` };
+          return {
+            ok: false,
+            output: `memory failed: target must be ${MEMORY_TARGETS.join("|")}`,
+          };
         return mutate(target, "memory_replace", (entries, prov) =>
           replaceEntry(entries, args, target, prov),
         );
@@ -531,15 +559,23 @@ export async function startMemoryCapability(
       parameters: schema(
         {
           target: TARGET_PROP,
-          title: { type: "string", description: "title of the entry to remove" },
+          title: {
+            type: "string",
+            description: "title of the entry to remove",
+          },
         },
         ["target", "title"],
       ) as never,
       run: async (args) => {
         const target = parseTarget(args.target);
         if (target === null)
-          return { ok: false, output: `memory failed: target must be ${MEMORY_TARGETS.join("|")}` };
-        return mutate(target, "memory_remove", (entries) => removeEntry(entries, args));
+          return {
+            ok: false,
+            output: `memory failed: target must be ${MEMORY_TARGETS.join("|")}`,
+          };
+        return mutate(target, "memory_remove", (entries) =>
+          removeEntry(entries, args),
+        );
       },
     },
     {
@@ -549,17 +585,19 @@ export async function startMemoryCapability(
       source: "capability",
       parameters: schema({ target: TARGET_PROP }, []) as never,
       run: async (args) => {
-        const target = args.target === undefined ? null : parseTarget(args.target);
+        const target =
+          args.target === undefined ? null : parseTarget(args.target);
         if (target === null && args.target !== undefined)
-          return { ok: false, output: `memory failed: target must be ${MEMORY_TARGETS.join("|")}` };
+          return {
+            ok: false,
+            output: `memory failed: target must be ${MEMORY_TARGETS.join("|")}`,
+          };
         if (loadError !== null)
           return { ok: false, output: `memory failed: ${loadError}` };
         return {
           ok: true,
           output:
-            target === null
-              ? report()
-              : renderEntries(state[target], target),
+            target === null ? report() : renderEntries(state[target], target),
         };
       },
     },
@@ -587,7 +625,9 @@ export async function startMemoryCapability(
 }
 
 function parseTarget(v: unknown): MemoryTarget | null {
-  return MEMORY_TARGETS.includes(v as MemoryTarget) ? (v as MemoryTarget) : null;
+  return MEMORY_TARGETS.includes(v as MemoryTarget)
+    ? (v as MemoryTarget)
+    : null;
 }
 
 /** Import a configured foreign store once, at session start. Read-only against
@@ -611,7 +651,10 @@ async function adoptStore(
     if (isDuplicate(state[target], e.title, e.text)) continue;
     const candidate = [
       ...state[target],
-      { ...e, provenance: { session: "", branch: "", event: null, tool: "adopt" } },
+      {
+        ...e,
+        provenance: { session: "", branch: "", event: null, tool: "adopt" },
+      },
     ];
     if (storeChars(candidate) > charCap(target, cfg)) break;
     state[target] = candidate;

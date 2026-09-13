@@ -20,7 +20,11 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/core/config.ts";
 import { openSession } from "../src/core/session.ts";
 import { loadSkills } from "../src/core/skills.ts";
-import { parseSlash, runLocal, type CommandDeps } from "../src/core/commands.ts";
+import {
+  parseSlash,
+  runLocal,
+  type CommandDeps,
+} from "../src/core/commands.ts";
 import { runTurn } from "../src/core/loop.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { composeSystemPrompt, skillReader } from "../src/main.ts";
@@ -60,7 +64,10 @@ function result(): StreamResult {
 }
 
 /** Records every request the loop actually sends. */
-function recordingProvider(): { provider: Provider; requests: ProviderRequest[] } {
+function recordingProvider(): {
+  provider: Provider;
+  requests: ProviderRequest[];
+} {
   const requests: ProviderRequest[] = [];
   return {
     requests,

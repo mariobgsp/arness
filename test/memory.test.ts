@@ -14,7 +14,11 @@ import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { loadConfig, type ArnessConfig, type MemoryConfig } from "../src/core/config.ts";
+import {
+  loadConfig,
+  type ArnessConfig,
+  type MemoryConfig,
+} from "../src/core/config.ts";
 import { openSession, type Session } from "../src/core/session.ts";
 import { loadSkills } from "../src/core/skills.ts";
 import { assembleSystemPrompt } from "../src/core/system-prompt.ts";
@@ -33,7 +37,11 @@ import {
   type MemoryManager,
 } from "../src/capabilities/memory.ts";
 import { composeSystemPrompt, memoryDir } from "../src/main.ts";
-import type { Provider, ProviderRequest, StreamResult } from "../src/providers/types.ts";
+import type {
+  Provider,
+  ProviderRequest,
+  StreamResult,
+} from "../src/providers/types.ts";
 
 const CTX: ToolContext = { cwd: "/" };
 
@@ -48,7 +56,9 @@ interface Fixture {
   store: (target?: "memory" | "user") => string;
 }
 
-async function fixture(overrides: Partial<MemoryConfig> = {}): Promise<Fixture> {
+async function fixture(
+  overrides: Partial<MemoryConfig> = {},
+): Promise<Fixture> {
   const root = await mkdtemp(join(tmpdir(), "arness-memory-"));
   const cfg = await loadConfig({
     env: {},
@@ -98,10 +108,14 @@ test("facts survive a session reopen, with provenance persisted", async () => {
   assert.equal(f.memory.snapshot(), "");
 
   // A new session reads the same file back.
-  const reopened = await startMemoryCapability(f.cfgMemory, new ToolRegistry(), {
-    session: f.session,
-    dir: f.dir,
-  });
+  const reopened = await startMemoryCapability(
+    f.cfgMemory,
+    new ToolRegistry(),
+    {
+      session: f.session,
+      dir: f.dir,
+    },
+  );
   const facts = reopened.facts("memory");
   assert.equal(facts.length, 1);
   assert.equal(facts[0]?.title, "build");
@@ -134,7 +148,11 @@ test("over-cap add is refused, writes nothing, and hands back the entries", asyn
 
 test("exact-duplicate adds are rejected", async () => {
   const f = await fixture();
-  const args = { target: "memory", title: "tabs", text: "this repo indents with two spaces" };
+  const args = {
+    target: "memory",
+    title: "tabs",
+    text: "this repo indents with two spaces",
+  };
   assert.equal((await add(f, args)).ok, true);
   const again = await add(f, args);
   assert.equal(again.ok, false);
@@ -169,7 +187,11 @@ test("replace and remove work by title; the failure cap bounds one turn", async 
   assert.match(capped.output, /failed in a row this turn/);
   // The cap is per-turn: the host clears it, and then a real write lands again.
   f.memory.newTurn();
-  const ok = await add(f, { target: "memory", title: "cap", text: "cleared per turn" });
+  const ok = await add(f, {
+    target: "memory",
+    title: "cap",
+    text: "cleared per turn",
+  });
   assert.equal(ok.ok, true);
 });
 
@@ -178,12 +200,22 @@ test("a torn or hand-edited store does not throw and loses nothing", async () =>
   await mkdir(f.dir, { recursive: true });
   await writeFile(
     f.store(),
-    ["stray note with no heading", "", "## kept", "a fact worth keeping", ""].join("\n"),
+    [
+      "stray note with no heading",
+      "",
+      "## kept",
+      "a fact worth keeping",
+      "",
+    ].join("\n"),
   );
-  const reopened = await startMemoryCapability(f.cfgMemory, new ToolRegistry(), {
-    session: f.session,
-    dir: f.dir,
-  });
+  const reopened = await startMemoryCapability(
+    f.cfgMemory,
+    new ToolRegistry(),
+    {
+      session: f.session,
+      dir: f.dir,
+    },
+  );
   assert.equal(reopened.facts("memory").length, 2);
   assert.match(reopened.snapshot(), /stray note with no heading/);
   assert.match(reopened.snapshot(), /a fact worth keeping/);
@@ -193,7 +225,13 @@ test("a torn or hand-edited store does not throw and loses nothing", async () =>
     dir: f.dir,
   });
   assert.equal(
-    (await registry.run("memory_add", { target: "memory", text: "new fact" }, CTX)).ok,
+    (
+      await registry.run(
+        "memory_add",
+        { target: "memory", text: "new fact" },
+        CTX,
+      )
+    ).ok,
     true,
   );
   const raw = await readFile(f.store(), "utf8");
@@ -218,7 +256,11 @@ test("an unreadable store is an error, never treated as empty", async () => {
     session: f.session,
     dir: f.dir,
   });
-  const write = await registry.run("memory_add", { target: "memory", text: "hi" }, CTX);
+  const write = await registry.run(
+    "memory_add",
+    { target: "memory", text: "hi" },
+    CTX,
+  );
   assert.equal(write.ok, false);
   assert.match(write.output, /unreadable/);
   const list = await registry.run("memory_list", {}, CTX);
@@ -228,12 +270,20 @@ test("an unreadable store is an error, never treated as empty", async () => {
 
 test("drift guard: an external edit is never blind-rewritten", async () => {
   const f = await fixture();
-  await add(f, { target: "memory", title: "mine", text: "written by the tool" });
+  await add(f, {
+    target: "memory",
+    title: "mine",
+    text: "written by the tool",
+  });
   await writeFile(
     f.store(),
     `${await readFile(f.store(), "utf8")}\n## human\nhand written, keep me\n`,
   );
-  const drifted = await add(f, { target: "memory", title: "next", text: "should refuse" });
+  const drifted = await add(f, {
+    target: "memory",
+    title: "next",
+    text: "should refuse",
+  });
   assert.equal(drifted.ok, false);
   assert.match(drifted.output, /changed outside arness/);
   assert.match(drifted.output, /\.bak/);
@@ -242,7 +292,11 @@ test("drift guard: an external edit is never blind-rewritten", async () => {
   assert.match(await readFile(f.store(), "utf8"), /hand written, keep me/);
 
   // After the refusal, the human's version is the baseline, so the retry lands.
-  const retry = await add(f, { target: "memory", title: "next", text: "lands now" });
+  const retry = await add(f, {
+    target: "memory",
+    title: "next",
+    text: "lands now",
+  });
   assert.equal(retry.ok, true);
   const raw = await readFile(f.store(), "utf8");
   assert.match(raw, /hand written, keep me/);
@@ -260,8 +314,14 @@ test("adopt is off by default and only imports when configured", async () => {
   const adopting = await fixture({
     adopt: [{ name: "memory", path: foreign, mode: "read" }],
   });
-  assert.match(adopting.memory.snapshot(), /a fact from a store I already keep/);
-  assert.match(await readFile(adopting.store(), "utf8"), /a fact from a store I already keep/);
+  assert.match(
+    adopting.memory.snapshot(),
+    /a fact from a store I already keep/,
+  );
+  assert.match(
+    await readFile(adopting.store(), "utf8"),
+    /a fact from a store I already keep/,
+  );
   assert.equal(
     await readFile(foreign, "utf8"),
     "## imported\na fact from a store I already keep\n",
@@ -271,17 +331,31 @@ test("adopt is off by default and only imports when configured", async () => {
 
 test("memory tools register and unregister", async () => {
   const f = await fixture();
-  for (const name of ["memory_add", "memory_replace", "memory_remove", "memory_list"])
+  for (const name of [
+    "memory_add",
+    "memory_replace",
+    "memory_remove",
+    "memory_list",
+  ])
     assert.ok(f.registry.has(name), `${name} registered`);
   f.memory.stop();
-  for (const name of ["memory_add", "memory_replace", "memory_remove", "memory_list"])
+  for (const name of [
+    "memory_add",
+    "memory_replace",
+    "memory_remove",
+    "memory_list",
+  ])
     assert.ok(!f.registry.has(name), `${name} removed`);
 });
 
 test("/memory shows the facts, the count, and the budget used", async () => {
   const f = await fixture();
   await add(f, { target: "memory", title: "gate", text: "node --run verify" });
-  await add(f, { target: "user", title: "lang", text: "answers in Indonesian" });
+  await add(f, {
+    target: "user",
+    title: "lang",
+    text: "answers in Indonesian",
+  });
   const deps = {
     session: f.session,
     themeMode: () => "dark" as const,
@@ -295,7 +369,10 @@ test("/memory shows the facts, the count, and the budget used", async () => {
   assert.match(out, /\/1375 chars/);
   assert.match(out, /node --run verify/);
   assert.match(out, /answers in Indonesian/);
-  assert.match(out, new RegExp(`/${MEMORY_MAX_TOKENS} tokens, frozen at session start`));
+  assert.match(
+    out,
+    new RegExp(`/${MEMORY_MAX_TOKENS} tokens, frozen at session start`),
+  );
   await assert.rejects(
     runLocal(parseSlash("/memory")!, {
       session: f.session,
@@ -351,7 +428,14 @@ test("frozen snapshot: a mid-session write leaves the composed prompt byte-ident
         content: "ok",
         reasoning: "",
         toolCalls: [],
-        usage: { input: 10, output: 2, total: 12, cachedRead: 0, cacheWrite: 0, reasoning: 0 },
+        usage: {
+          input: 10,
+          output: 2,
+          total: 12,
+          cachedRead: 0,
+          cacheWrite: 0,
+          reasoning: 0,
+        },
         stopReason: "stop",
         model: "fake/model",
         firstTokenAt: null,
@@ -404,7 +488,11 @@ test("frozen snapshot: a mid-session write leaves the composed prompt byte-ident
     session: f.session,
     dir: f.dir,
   });
-  const freshPrompt = await composeSystemPrompt(f.cfg, skills, fresh.snapshot());
+  const freshPrompt = await composeSystemPrompt(
+    f.cfg,
+    skills,
+    fresh.snapshot(),
+  );
   assert.notEqual(freshPrompt, prompt);
   assert.match(freshPrompt, /written mid-session/);
 
@@ -416,7 +504,9 @@ test("frozen snapshot: a mid-session write leaves the composed prompt byte-ident
   const stage = rows[1]?.stages.find((s) => s.name === "system");
   assert.ok(stage, "memory rides in the tracked system stage");
   assert.ok(stage.changed);
-  const block = renderMemoryBlock(parseStore(await readFile(f.store(), "utf8"), "memory"));
+  const block = renderMemoryBlock(
+    parseStore(await readFile(f.store(), "utf8"), "memory"),
+  );
   assert.ok(
     stage.bytesAfter > block.length,
     "system stage is priced at least as large as the injected block",
