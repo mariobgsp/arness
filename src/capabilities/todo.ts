@@ -451,7 +451,10 @@ export function startTodoCapability(
             ? state.items.find((i) => i.id === id)
             : undefined;
         if (item === undefined)
-          return { ok: false, output: `todo failed: no todo with id ${String(id)}` };
+          return {
+            ok: false,
+            output: `todo failed: no todo with id ${String(id)}`,
+          };
         return { ok: true, output: JSON.stringify(item, null, 2) };
       },
     },

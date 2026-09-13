@@ -127,10 +127,13 @@ describe("todo state machine", () => {
   });
 
   it("carries a metadata bag: add sets it, update extends it, restore keeps it", () => {
-    let state = addItem({ items: [], nextId: 1 }, {
-      subject: "a",
-      metadata: { pr: 7 },
-    }).state;
+    let state = addItem(
+      { items: [], nextId: 1 },
+      {
+        subject: "a",
+        metadata: { pr: 7 },
+      },
+    ).state;
     assert.deepEqual(state.items[0]?.metadata, { pr: 7 });
     state = updateItem(state, { id: 1, metadata: { branch: "main" } }).state;
     assert.deepEqual(state.items[0]?.metadata, { pr: 7, branch: "main" });
@@ -252,17 +255,15 @@ describe("todo capability over a real session", () => {
     const registry = new ToolRegistry();
     startTodoCapability(session, registry);
     await registry.get("todo_add")?.run({ subject: "a" }, { cwd: "/tmp" });
-    const bad = await registry
-      .get("todo_update")
-      ?.run(
-        {
-          id: 1,
-          status: "completed",
-          addBlockedBy: undefined,
-          removeBlockedBy: undefined,
-        },
-        { cwd: "/tmp" },
-      );
+    const bad = await registry.get("todo_update")?.run(
+      {
+        id: 1,
+        status: "completed",
+        addBlockedBy: undefined,
+        removeBlockedBy: undefined,
+      },
+      { cwd: "/tmp" },
+    );
     assert.equal(bad?.ok, true, "a valid transition still succeeds");
     const refused = await registry
       .get("todo_update")

@@ -14,7 +14,10 @@ import { loadConfig } from "../src/core/config.ts";
 import { runTurn } from "../src/core/loop.ts";
 import { openSession, type Session } from "../src/core/session.ts";
 import { HookBus } from "../src/ext/hooks.ts";
-import { startTodoCapability, type TodoState } from "../src/capabilities/todo.ts";
+import {
+  startTodoCapability,
+  type TodoState,
+} from "../src/capabilities/todo.ts";
 import {
   countTodos,
   createTodoGuard,
@@ -248,7 +251,9 @@ describe("crew close-out", () => {
     const { registry } = await armed();
     await registry.get("todo_add")?.run({ subject: "a" }, { cwd: "/tmp" });
     await registry.get("todo_add")?.run({ subject: "b" }, { cwd: "/tmp" });
-    await registry.get("todo_update")?.run({ id: 1, status: "completed" }, { cwd: "/tmp" });
+    await registry
+      .get("todo_update")
+      ?.run({ id: 1, status: "completed" }, { cwd: "/tmp" });
     const opened = await registry.get("crew_open")?.run({}, { cwd: "/tmp" });
     assert.equal(opened?.ok, true);
     assert.match(opened?.output ?? "", /todo 1\/2 completed/);
@@ -259,7 +264,9 @@ describe("crew close-out", () => {
     const { registry } = await armed();
     await registry.get("todo_add")?.run({ subject: "a" }, { cwd: "/tmp" });
     await registry.get("todo_add")?.run({ subject: "b" }, { cwd: "/tmp" });
-    await registry.get("todo_update")?.run({ id: 1, status: "completed" }, { cwd: "/tmp" });
+    await registry
+      .get("todo_update")
+      ?.run({ id: 1, status: "completed" }, { cwd: "/tmp" });
     const closed = await registry.get("crew_close")?.run({}, { cwd: "/tmp" });
     assert.equal(closed?.ok, false);
     assert.match(closed?.output ?? "", /2 \(pending\)/);
@@ -269,7 +276,9 @@ describe("crew close-out", () => {
   it("crew_close succeeds once every task is completed", async () => {
     const { registry } = await armed();
     await registry.get("todo_add")?.run({ subject: "a" }, { cwd: "/tmp" });
-    await registry.get("todo_update")?.run({ id: 1, status: "completed" }, { cwd: "/tmp" });
+    await registry
+      .get("todo_update")
+      ?.run({ id: 1, status: "completed" }, { cwd: "/tmp" });
     const closed = await registry.get("crew_close")?.run({}, { cwd: "/tmp" });
     assert.equal(closed?.ok, true);
     assert.match(closed?.output ?? "", /every task is completed/);
@@ -340,9 +349,7 @@ describe("guard through a real turn", () => {
       "go",
     );
 
-    const results = session
-      .eventsOf()
-      .filter((e) => e.kind === "tool_result");
+    const results = session.eventsOf().filter((e) => e.kind === "tool_result");
     const bashResults = results.filter((e) => e.data.name === "bash");
     assert.equal(bashResults.length, 2);
     assert.equal(bashResults[0]?.data.ok, false, "first bash is nudged");
