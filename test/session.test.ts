@@ -200,8 +200,11 @@ test("a second tear does not erase the first salvage", async () => {
   await openSession({ path: session.path, cwd: "/work" });
 
   const bak = await readFile(`${session.path}.bak`, "utf8");
-  assert.equal(bak.includes("aaaa0001"), true, "the first tear survives");
-  assert.equal(bak.includes("aaaa0002"), true, "and so does the second");
+  assert.equal(
+    bak,
+    '{"id":"aaaa0001","seq":6,"kind":"no\n{"id":"aaaa0002","seq":7,"kind":"no\n',
+    "each tear is salvaged exactly once, in order, one per line",
+  );
 });
 
 test("a torn final line moves to a .bak before the next append", async () => {

@@ -215,20 +215,22 @@ export async function runTurn(
 
       const calls = streamed.toolCalls;
       toolCalls += calls.length;
-      for (const call of calls)
-        await deps.session.appendEvent("tool_call", {
-          callId: call.id,
-          name: call.name,
-          args: call.args,
-        });
 
       // Every declared call gets exactly one result, even if this block throws.
       // A dangling `tool_call` id cannot be satisfied by any later request on an
       // append-only branch, so the branch would be unusable forever — hence the
-      // `finally`: a throwing `emit` subscriber or a failed append must not be
-      // able to leave one behind.
+      // `finally`. The batch append of the calls themselves is INSIDE the `try`:
+      // outside it, a failure partway through would leave earlier `tool_call`
+      // entries durable with no result, which is the exact state this prevents.
       const ran = new Set<WireToolCall>();
+      let bodyFailed = false;
       try {
+        for (const call of calls)
+          await deps.session.appendEvent("tool_call", {
+            callId: call.id,
+            name: call.name,
+            args: call.args,
+          });
         for (const call of calls) {
           if (deps.signal?.aborted || truncated) break;
           emit({ type: "tool_call", call });
@@ -251,17 +253,26 @@ export async function runTurn(
           });
           ran.add(call);
         }
+      } catch (err) {
+        bodyFailed = true;
+        throw err;
       } finally {
-        for (const call of calls) {
-          if (ran.has(call)) continue;
-          await deps.session.appendEvent("tool_result", {
-            callId: call.id,
-            name: call.name,
-            ok: false,
-            output: truncated
-              ? "not executed: stream ended without a terminator"
-              : "not executed: turn aborted",
-          });
+        // A failing stub append must not replace the error that got us here: the
+        // body's failure is the one the caller needs to see.
+        try {
+          for (const call of calls) {
+            if (ran.has(call)) continue;
+            await deps.session.appendEvent("tool_result", {
+              callId: call.id,
+              name: call.name,
+              ok: false,
+              output: truncated
+                ? "not executed: stream ended without a terminator"
+                : "not executed: turn aborted",
+            });
+          }
+        } catch (stubErr) {
+          if (!bodyFailed) throw stubErr;
         }
       }
 

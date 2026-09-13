@@ -61,12 +61,14 @@ export interface ParseOptions {
 }
 
 /**
- * Cap on a frame that has not yet seen its blank-line boundary. Deliberately
- * generous: a whole completion can legitimately arrive as ONE frame (the local
- * gateway buffers and flushes in bursts, and `max_tokens` can be 384k), so this
- * exists to catch a MISSING boundary, not a large frame. It is also checked only
- * on the residual after complete frames are drained — checked on the raw buffer,
- * the same bytes would parse or throw depending on TCP read sizes.
+ * Cap on a frame whose blank-line boundary has not arrived yet. This is a FRAME
+ * limit, not a guarantee that identical bytes behave identically: a legitimate
+ * frame larger than this fails however the bytes are chunked, because the residual
+ * *is* the frame. It is deliberately generous because a whole completion can
+ * arrive as one frame (the local gateway buffers and flushes in bursts, and
+ * `max_tokens` can be 384k). It catches a missing boundary, and it is checked only
+ * after complete frames are drained, so a large burst of complete frames cannot
+ * trip it. Note `buf.length` counts UTF-16 units, not bytes.
  */
 export const MAX_SSE_BUFFER = 8 * 1024 * 1024;
 

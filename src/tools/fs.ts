@@ -48,7 +48,10 @@ async function writeAtomic(path: string, content: string): Promise<void> {
   }
 }
 
-/** Line window read by streaming: bounded memory on a file too big to read whole. */
+/**
+ * Line window read by streaming. The RETURNED window is bounded in bytes; peak
+ * memory is still one line, because splitting a line requires materializing it.
+ */
 async function readLineWindow(
   path: string,
   offset: number,
@@ -71,7 +74,13 @@ async function readLineWindow(
       if (bytes + size > MAX_READ_BYTES && lines.length > 0)
         return { lines, total: null };
       bytes += size;
-      lines.push(size > MAX_READ_BYTES ? line.slice(0, MAX_READ_BYTES) : line);
+      // Slice by BYTES, not chars: a char-count slice can be several times the byte
+      // budget, and it can split a surrogate pair.
+      lines.push(
+        size > MAX_READ_BYTES
+          ? Buffer.from(line).subarray(0, MAX_READ_BYTES).toString("utf8")
+          : line,
+      );
       if (lines.length >= limit || bytes >= MAX_READ_BYTES)
         return { lines, total: null }; // no full scan
     }

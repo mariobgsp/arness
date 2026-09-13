@@ -131,6 +131,37 @@ test("write and edit replace the file atomically, with no temp residue", async (
   assert.equal(await readFile(join(dir, "b.txt"), "utf8"), "fourth\n");
 });
 
+test("read: one multi-byte line past the byte cap is sliced by BYTES", async () => {
+  const ctx = await scratch();
+  const big = join(ctx.cwd, "oneline.log");
+  // 3M four-byte characters = ~12 MB, one line, no newline.
+  await writeFile(big, "😀".repeat(3 * 1024 * 1024));
+  assert.ok((await stat(big)).size > 8 * 1024 * 1024);
+
+  const r = await readTool().run({ path: "oneline.log", limit: 5 }, ctx);
+  assert.equal(r.ok, true);
+  assert.equal(r.meta?.truncated, true);
+  // A char-count slice would return ~32 MB here; the window is byte-bounded.
+  const bytes = Buffer.byteLength(String(r.output));
+  assert.ok(
+    bytes <= 8 * 1024 * 1024 + 1024,
+    `window must stay inside the byte cap, got ${bytes}`,
+  );
+});
+
+test("edit preserves a mode that umask would strip", async () => {
+  const ctx = await scratch();
+  await writeTool().run({ path: "mode.txt", content: "x\n" }, ctx);
+  const target = join(ctx.cwd, "mode.txt");
+  await chmod(target, 0o604); // 604 is untouched by umask 022, so it discriminates
+  const edited = await editTool().run(
+    { path: "mode.txt", old: "x", new: "y" },
+    ctx,
+  );
+  assert.equal(edited.ok, true);
+  assert.equal((await stat(target)).mode & 0o777, 0o604);
+});
+
 test("read: a file past the byte cap is sliced by streaming, not loaded whole", async () => {
   const ctx = await scratch();
   const big = join(ctx.cwd, "big.log");

@@ -361,6 +361,38 @@ test("a stream with no terminator fails the turn and stubs its calls", async () 
   assert.match(String(result?.data.output), /without a terminator/);
 });
 
+test("a throwing emit subscriber cannot leave a dangling tool_call", async () => {
+  // The reviewer's point: the previous abort test passes even without the
+  // `finally`, because it aborts inside the tool. This one throws from a
+  // subscriber, which is the reason the `finally` exists.
+  const calls: WireToolCall[] = [1, 2].map((n) => ({
+    id: `call_${n}`,
+    name: "probe",
+    args: `{"n":${n}}`,
+  }));
+  const h = await harness([{ toolCalls: calls }]);
+  const deps = {
+    ...h.deps,
+    emit: (e: LoopEvent) => {
+      if (e.type === "tool_call") throw new Error("subscriber blew up");
+      h.events.push(e);
+    },
+  };
+
+  // Whatever surfaces, the log must be self-consistent.
+  await runTurn(deps, "hostile subscriber").catch(() => undefined);
+
+  const ids = h.session
+    .eventsOf()
+    .filter((e) => e.kind === "tool_result")
+    .map((e) => String(e.data.callId));
+  assert.deepEqual(
+    [...ids].sort(),
+    ["call_1", "call_2"],
+    "every declared call is stubbed despite the throw",
+  );
+});
+
 test("an aborted turn appends an event and does not throw", async () => {
   const controller = new AbortController();
   controller.abort();

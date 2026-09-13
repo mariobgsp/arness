@@ -71,7 +71,19 @@ async function runBash(
   // An already-aborted signal fires no `abort` event, so the listener below would
   // never run and the command would execute anyway. Check before spawning.
   if (ctx.signal?.aborted)
-    return { ok: false, output: "bash aborted before start" };
+    return {
+      ok: false,
+      output: "bash aborted before start",
+      meta: {
+        code: null,
+        signal: null,
+        ms: 0,
+        cwd,
+        timedOut: false,
+        truncated: false,
+        aborted: true,
+      },
+    };
 
   // `detached` makes the child a process-group leader. A backgrounded grandchild
   // inherits the stdout/stderr pipes, so `close` never fires while it lives, and
@@ -141,6 +153,9 @@ async function runBash(
     // Resolve on `exit`, not `close`: `close` waits for the pipes, which a
     // surviving background grandchild holds open forever.
     child.on("exit", (code, signal) => {
+      // The timeout must not outlive the process it targets: `exit` fires after
+      // Node's waitpid, so the pid is already reapable from here on.
+      clearTimeout(timer);
       const grace = setTimeout(() => {
         detachStdio(child);
         finish(code, signal);
@@ -155,8 +170,9 @@ async function runBash(
   clearTimeout(timer);
   ctx.signal?.removeEventListener("abort", onAbort);
   // Clean the group up HERE rather than leaving a detached timer to SIGKILL it a
-  // second later: a process group can be reaped and its id reused in that window,
-  // so a stale group signal would land on an innocent process group.
+  // second later. This NARROWS the window in which a reaped pid can be reused as
+  // another group's leader; it does not remove it, because the direct child's exit
+  // may precede the group actually being gone.
   if (timedOut || ctx.signal?.aborted) killGroup("SIGKILL");
   detachStdio(child);
 

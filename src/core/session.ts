@@ -350,16 +350,21 @@ export async function openSession(opts: OpenSessionOptions): Promise<Session> {
  * events instead of one.
  */
 async function repairTornTail(path: string): Promise<void> {
-  let text: string;
+  let buf: Buffer;
   try {
-    text = await readFile(path, "utf8");
+    buf = await readFile(path);
   } catch {
     return; // absent or unreadable: `readEvents` reports it
   }
-  if (text === "" || text.endsWith("\n")) return;
+  if (buf.length === 0 || buf[buf.length - 1] === 0x0a) return;
 
-  const cut = text.lastIndexOf("\n") + 1;
-  const tail = text.slice(cut);
+  // Byte offsets throughout. Decoding to a string first is wrong twice over: a
+  // retained prefix containing invalid UTF-8 (which a second writer can leave
+  // behind) re-encodes to a different length, so the offset computed from the
+  // string overshoots into the torn region — and `truncate` past EOF extends the
+  // file with NULs.
+  const cut = buf.lastIndexOf(0x0a) + 1;
+  const tail = buf.subarray(cut).toString("utf8");
 
   if (isCompleteEventLine(tail)) {
     await appendFile(path, "\n", { mode: 0o600 });
@@ -368,7 +373,15 @@ async function repairTornTail(path: string): Promise<void> {
 
   // Appended, never overwritten: a second tear must not erase the first salvage.
   await appendFile(`${path}.bak`, `${tail}\n`, { mode: 0o600 });
-  await truncate(path, Buffer.byteLength(text.slice(0, cut)));
+
+  // That snapshot is stale across the awaits above. Single-writer is the supported
+  // model, but truncating to a stale offset would silently delete an event a second
+  // writer committed meanwhile, so re-check the size first.
+  const size = await stat(path)
+    .then((s) => s.size)
+    .catch(() => -1);
+  if (size !== buf.length) return;
+  await truncate(path, cut);
 }
 
 /** O(1) tail check: is the last byte a newline? If not, repair before appending. */
@@ -387,11 +400,14 @@ async function ensureTerminated(path: string): Promise<void> {
   }
 }
 
-/** A newline-less tail can still be a whole, valid event — a crash one byte short. */
+/**
+ * A newline-less tail can still be a whole, valid event — a crash one byte short.
+ * Delegates to the reader's own predicate: a weaker local copy could keep a line
+ * that `readEvents` then skips, leaving it on disk looking committed forever.
+ */
 function isCompleteEventLine(line: string): boolean {
   try {
-    const value = JSON.parse(line) as { id?: unknown; kind?: unknown };
-    return typeof value?.id === "string" && typeof value?.kind === "string";
+    return isEvent(JSON.parse(line));
   } catch {
     return false;
   }
