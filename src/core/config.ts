@@ -36,6 +36,7 @@ export interface ArnessConfig {
   agents: AgentsConfig;
   skills: SkillsConfig;
   memory: MemoryConfig;
+  review: ReviewConfig;
   todo: TodoConfig;
   mcp: McpConfig;
   lsp: LspConfig;
@@ -118,6 +119,16 @@ export interface MemoryConfig {
   adopt: MemoryAdoptConfig[];
 }
 
+/** Auto-learn review cadence. OFF by default: a plain run never forks a branch
+ *  and never spends a token reviewing, so the default configuration behaves
+ *  exactly like a build without this section. */
+export interface ReviewConfig {
+  /** Review every N completed turns. `0` = off (the default). */
+  everyTurns: number;
+  /** Run one review when the session ends. Off by default. */
+  onSessionEnd: boolean;
+}
+
 export interface McpServerConfig {
   command: string;
   args: string[];
@@ -174,6 +185,7 @@ const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
     userCap: 1375,
     adopt: [],
   },
+  review: { everyTurns: 0, onSessionEnd: false },
   todo: { guard: false },
   mcp: { servers: {} },
   lsp: { servers: {}, defaultIdleMs: null },
@@ -237,6 +249,7 @@ function mergeFile(
     agents: { ...base.agents },
     skills: { ...base.skills },
     memory: { ...base.memory, adopt: base.memory.adopt.map((a) => ({ ...a })) },
+    review: { ...base.review },
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
@@ -563,6 +576,31 @@ function mergeFile(
       }
     }
   }
+  if (raw.review !== undefined) {
+    if (!isRecord(raw.review))
+      throw new ConfigError(`bad config ${path}: "review" must be an object`);
+    const r = raw.review;
+    if (r.everyTurns !== undefined) {
+      // 0 is the off switch, so negatives stay a hard error rather than
+      // silently meaning "off" for someone who meant "every turn".
+      if (
+        typeof r.everyTurns !== "number" ||
+        !Number.isInteger(r.everyTurns) ||
+        r.everyTurns < 0
+      )
+        throw new ConfigError(
+          `bad config ${path}: "review.everyTurns" must be a non-negative integer (0 = off)`,
+        );
+      out.review.everyTurns = r.everyTurns;
+    }
+    if (r.onSessionEnd !== undefined) {
+      if (typeof r.onSessionEnd !== "boolean")
+        throw new ConfigError(
+          `bad config ${path}: "review.onSessionEnd" must be a boolean`,
+        );
+      out.review.onSessionEnd = r.onSessionEnd;
+    }
+  }
   if (raw.todo !== undefined) {
     if (!isRecord(raw.todo))
       throw new ConfigError(`bad config ${path}: "todo" must be an object`);
@@ -600,6 +638,7 @@ function applyEnv(
     agents: { ...base.agents },
     skills: { ...base.skills },
     memory: { ...base.memory },
+    review: { ...base.review },
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
@@ -649,6 +688,16 @@ function applyEnv(
       throw new ConfigError(`bad env ARNESS_USER_MEMORY_CAP: not a number`);
     out.memory.userCap = n;
   }
+  if (env.ARNESS_REVIEW_EVERY_TURNS) {
+    const n = Number(env.ARNESS_REVIEW_EVERY_TURNS);
+    if (!Number.isInteger(n) || n < 0)
+      throw new ConfigError(
+        `bad env ARNESS_REVIEW_EVERY_TURNS: must be a non-negative integer`,
+      );
+    out.review.everyTurns = n;
+  }
+  if (env.ARNESS_REVIEW_ON_SESSION_END)
+    out.review.onSessionEnd = env.ARNESS_REVIEW_ON_SESSION_END === "1";
   if (env.ARNESS_TODO_GUARD) out.todo.guard = env.ARNESS_TODO_GUARD === "1";
   return out;
 }
@@ -670,6 +719,7 @@ export async function loadConfig(
     optimizer: { ...DEFAULTS.optimizer },
     notices: { ...DEFAULTS.notices },
     theme: { ...DEFAULTS.theme },
+    review: { ...DEFAULTS.review },
     todo: { ...DEFAULTS.todo },
     modelLimits: { ...DEFAULTS.modelLimits },
     ...dirs,
