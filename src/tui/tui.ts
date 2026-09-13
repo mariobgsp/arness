@@ -31,6 +31,7 @@ import {
   parseSlash,
   runLocal,
   CommandError,
+  type ExtCommandTable,
   type ParsedSlash,
 } from "../core/commands.ts";
 import { loadTheme, paint, type Theme, type ThemeMode } from "./theme.ts";
@@ -318,6 +319,8 @@ export interface TuiDeps {
   contextWindow: number;
   themeMode: ThemeMode;
   onThemeMode?: (mode: ThemeMode) => void;
+  /** Extension slash commands, dispatched after the builtins. */
+  extCommands?: ExtCommandTable;
 }
 
 export async function startTui(
@@ -517,15 +520,19 @@ export async function startTui(
         }
         if (slash) {
           try {
-            const res = await runLocal(slash, {
-              session: deps.session,
-              ledgerPath: deps.ledgerPath,
-              themeMode: () => themeMode,
-              setThemeMode: (m) => {
-                themeMode = m;
-                deps.onThemeMode?.(m);
+            const res = await runLocal(
+              slash,
+              {
+                session: deps.session,
+                ledgerPath: deps.ledgerPath,
+                themeMode: () => themeMode,
+                setThemeMode: (m) => {
+                  themeMode = m;
+                  deps.onThemeMode?.(m);
+                },
               },
-            });
+              deps.extCommands,
+            );
             if (res.output !== "") sink.line(res.output);
             // Re-resolve the palette so a /theme switch shows up at once.
             const re = await loadTheme({ mode: themeMode });

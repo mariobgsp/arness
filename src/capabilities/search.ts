@@ -207,7 +207,7 @@ export function labelChunk(url: string, text: string, cut: number): string {
   // The URL slot is attacker-influenced (redirect Location chains, vendor SERP
   // data): a raw `][/untrusted]` plus newline would forge a delimiter break in
   // model context. Strip brackets and line breaks from the label.
-  const safeUrl = url.replace(/[\[\]\r\n]/g, "");
+  const safeUrl = url.replace(/[[\]\r\n]/g, "");
   const body = cut > 0 ? `${text}\u2026[truncated ${cut} chars]\u2026` : text;
   return `[untrusted web: ${safeUrl} fetched ${date}]${body}[/untrusted]`;
 }
@@ -738,10 +738,7 @@ export async function startSearchCapability(
             const ct = contentType.toLowerCase();
             // No carve-out for a missing content-type: binary-over-plain-HTTP
             // would otherwise decode to garbage delivered ok:true into context.
-            if (
-              !ct.startsWith("text/html") &&
-              !ct.startsWith("text/plain")
-            )
+            if (!ct.startsWith("text/html") && !ct.startsWith("text/plain"))
               return {
                 ok: false,
                 output: `web_fetch failed: unsupported content-type ${

@@ -6,9 +6,10 @@
  */
 
 import { parseArgs } from "node:util";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import { loadConfig, resolveLimits, type ArnessConfig } from "./core/config.ts";
-import { runTurn, optimizeOptions, type TurnResult } from "./core/loop.ts";
 import { createCoalescer } from "./core/render.ts";
 import { openSession, sessionDir } from "./core/session.ts";
 import { formatCount, formatTotals, formatTurnLine } from "./core/tokens.ts";
@@ -38,6 +39,17 @@ import { bashTool } from "./tools/bash.ts";
 import { editTool, readTool, writeTool } from "./tools/fs.ts";
 import { ToolRegistry } from "./tools/registry.ts";
 import { findTool, grepTool, lsTool } from "./tools/search.ts";
+import { SLASH_COMMANDS } from "./core/commands.ts";
+import {
+  runTurn,
+  optimizeOptions,
+  type ExtToolGate,
+  type TurnResult,
+} from "./core/loop.ts";
+import { HookBus } from "./ext/hooks.ts";
+import { ExtensionLoader } from "./ext/loader.ts";
+import type { ExtCommandTable } from "./core/commands.ts";
+import { bundledExtensionsDir, userExtensionsDir } from "./ext/types.ts";
 
 const VERSION = "0.0.0";
 
@@ -64,7 +76,7 @@ options:
       --theme <mode>    single-run theme override: auto|dark|light
       --print-theme     print {source,variant} + values and exit
       --debug           TUI: show optimizer lines + full tool output
-      --no-ext          accept without effect (extensions are optional)
+      --no-ext          skip loading extensions
       --print-config    print resolved config as JSON and exit
       --savings         print optimizer totals from the ledger and exit
   -h, --help            show this help
@@ -144,6 +156,42 @@ export function buildRegistry(): ToolRegistry {
   return registry;
 }
 
+export interface ExtSystem {
+  loader: ExtensionLoader;
+  bus: HookBus;
+  gate: ExtToolGate;
+  commands: ExtCommandTable;
+}
+
+/** Loader + bus + loop gate, wired to one registry. Null under --no-ext. */
+export function buildExtSystem(
+  cfg: ArnessConfig,
+  sessionId: string,
+  registry: ToolRegistry,
+): ExtSystem {
+  const bus = new HookBus();
+  const commands: ExtCommandTable = new Map();
+  const loader = new ExtensionLoader({
+    bundledDir: bundledExtensionsDir(cfg.cwd),
+    userDir: userExtensionsDir(cfg.configDir),
+    registry,
+    commands,
+    builtinCommands: SLASH_COMMANDS,
+    bus,
+    config: cfg,
+    sessionId,
+    log: (msg) => console.error(msg),
+  });
+  const gate: ExtToolGate = {
+    turnStart: (input) => bus.emit("turn_start", { input }),
+    turnEnd: (usage, totals) => bus.emit("turn_end", { usage, totals }),
+    checkTool: (name, args) => bus.checkTool(name, args),
+    noteTool: (name, ok, output) => bus.noteTool(name, ok, output),
+    noteStream: (delta) => bus.noteStream(delta.kind, delta.chars, delta.atMs),
+  };
+  return { loader, bus, gate, commands };
+}
+
 /**
  * `arness -p "…" | head` closes stdout early. An unhandled EPIPE on stdout
  * prints a stack trace and exits non-zero; a consumer that stopped reading is
@@ -211,8 +259,7 @@ export async function main(argv: string[]): Promise<number> {
       search: {
         ...cfg.search,
         apiKey:
-          typeof cfg.search.apiKey === "string" &&
-          cfg.search.apiKey !== ""
+          typeof cfg.search.apiKey === "string" && cfg.search.apiKey !== ""
             ? "[redacted]"
             : cfg.search.apiKey,
       },
@@ -274,6 +321,7 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
   let lsp: Awaited<ReturnType<typeof startLspServers>> | undefined;
   let search: Awaited<ReturnType<typeof startSearchCapability>> | undefined;
   let agents: Awaited<ReturnType<typeof startAgentCapability>> | undefined;
+  let extForTui: ExtSystem | null | undefined;
   try {
     mcp = await startMcpServers(cfg.mcp, registry);
     lsp = await startLspServers(cfg.lsp, registry);
@@ -289,6 +337,15 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
       ledgerPath: ledgerPath(cfg.stateDir),
       systemPrompt: DEFAULT_SYSTEM_PROMPT,
     });
+    const ext = cli.noExt ? null : buildExtSystem(cfg, session.id, registry);
+    extForTui = ext;
+    if (ext) {
+      await ext.loader.load();
+      await ext.bus.emit("session_start", {
+        sessionId: session.id,
+        cwd: cfg.cwd,
+      });
+    }
     return await startTui(
       {
         session,
@@ -302,10 +359,17 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
         systemPrompt: DEFAULT_SYSTEM_PROMPT,
         contextWindow: limits.contextWindow,
         themeMode: cfg.theme.mode,
+        ...(ext ? { extCommands: ext.commands } : {}),
       },
       { debug: cli.debug, verbose: cli.debug },
     );
   } finally {
+    if (extForTui !== undefined && extForTui !== null) {
+      await extForTui.bus.emit("session_end", {
+        sessionId: session.id,
+        reason: "exit",
+      });
+    }
     if (agents !== undefined) await stopAgentCapability(agents);
     if (search !== undefined) await stopSearchCapability(search);
     if (lsp !== undefined) await stopLspServers(lsp);
@@ -345,6 +409,14 @@ async function runPrint(
     ledgerPath: ledgerPath(cfg.stateDir),
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
   });
+  const ext = cli.noExt ? null : buildExtSystem(cfg, session.id, registry);
+  if (ext) {
+    await ext.loader.load();
+    await ext.bus.emit("session_start", {
+      sessionId: session.id,
+      cwd: cfg.cwd,
+    });
+  }
   const tools = registry
     .specs()
     .map((t) => t.name)
@@ -398,6 +470,12 @@ async function runPrint(
     console.log(
       `request      ${request.messages.length} messages, stream=${String(request.stream)}`,
     );
+    if (ext) {
+      await ext.bus.emit("session_end", {
+        sessionId: session.id,
+        reason: "dry-run",
+      });
+    }
     return 0;
   }
 
@@ -433,6 +511,7 @@ async function runPrint(
       ledgerPath: ledgerPath(cfg.stateDir),
       systemPrompt: DEFAULT_SYSTEM_PROMPT,
       signal: controller.signal,
+      ...(ext ? { ext: ext.gate } : {}),
       emit: (event) => {
         switch (event.type) {
           case "text_delta":
@@ -471,6 +550,12 @@ async function runPrint(
       out.stop();
       status.stop();
       process.off("SIGINT", onSigint);
+      if (ext) {
+        await ext.bus.emit("session_end", {
+          sessionId: session.id,
+          reason: "exit",
+        });
+      }
       await stopAgentCapability(agents);
       await stopSearchCapability(search);
       await stopLspServers(lsp);
@@ -521,4 +606,18 @@ async function runTurnWithCleanup(
   }
 }
 
-process.exitCode = await main(process.argv.slice(2));
+// Import-safe entrypoint: running `node src/main.ts` starts the CLI, but
+// importing this module (tests, TUI host) must not run argv as a side effect.
+if (isDirectRun()) process.exitCode = await main(process.argv.slice(2));
+
+function isDirectRun(): boolean {
+  const invoked = process.argv[1];
+  if (invoked === undefined) return false;
+  try {
+    return (
+      realpathSync(invoked) === realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+}

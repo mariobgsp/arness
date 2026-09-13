@@ -18,6 +18,29 @@ export const SLASH_COMMANDS = [
   "/theme",
 ] as const;
 
+export interface ExtCommandContext {
+  cwd: string;
+  sessionId: string;
+  signal?: AbortSignal;
+}
+
+export interface ExtCommandOutcome {
+  ok: boolean;
+  text: string;
+}
+
+export interface ExtCommandRecord {
+  description: string;
+  handler: (
+    argv: string[],
+    ctx: ExtCommandContext,
+  ) => Promise<ExtCommandOutcome>;
+  owner: string;
+}
+
+/** Loader-owned table, dispatched after the builtins. */
+export type ExtCommandTable = Map<string, ExtCommandRecord>;
+
 export interface ParsedSlash {
   name: string;
   args: string[];
@@ -40,8 +63,8 @@ export function parseSlash(line: string): ParsedSlash | null {
   return { name, args: parts.slice(1), raw: line.trim() };
 }
 
-export function helpText(): string {
-  return [
+export function helpText(extra?: ExtCommandTable): string {
+  const base = [
     "/help — this list",
     "/quit — leave (empty line twice also works via Ctrl+D)",
     "/fork [eventId] — branch from an event (default: branch head); pointer only, no copying",
@@ -49,7 +72,15 @@ export function helpText(): string {
     "/switch <id> — move the pointer to another branch",
     "/savings — optimizer totals from the ledger",
     "/theme [auto|dark|light] — show or set the theme mode",
-  ].join("\n");
+  ];
+  if (extra) {
+    for (const [name, rec] of [...extra.entries()].sort((a, b) =>
+      a[0] < b[0] ? -1 : 1,
+    )) {
+      base.push(`/${name} — ${rec.description} (from ${rec.owner})`);
+    }
+  }
+  return base.join("\n");
 }
 
 export interface CommandDeps {
@@ -61,10 +92,12 @@ export interface CommandDeps {
 
 /** Run a parsed slash command. Validates everything BEFORE touching the log, so
  *  a failing command leaves the session file byte-identical. Returns the text
- *  to print plus whether the TUI should quit. */
+ *  to print plus whether the TUI should quit. Extension commands dispatch
+ *  after the builtins; unknown stays an error. */
 export async function runLocal(
   cmd: ParsedSlash,
   deps: CommandDeps,
+  extra?: ExtCommandTable,
 ): Promise<{ output: string; quit: boolean }> {
   switch (cmd.name) {
     case "/help":
@@ -133,7 +166,18 @@ export async function runLocal(
       deps.setThemeMode(want);
       return { output: `theme ${want}`, quit: false };
     }
-    default:
+    default: {
+      if (extra) {
+        const rec = extra.get(cmd.name.replace(/^\//, ""));
+        if (rec) {
+          const res = await rec.handler(cmd.args, {
+            cwd: deps.session.cwd,
+            sessionId: deps.session.id,
+          });
+          return { output: res.text, quit: false };
+        }
+      }
       throw new CommandError(`unknown command: ${cmd.name} (try /help)`);
+    }
   }
 }

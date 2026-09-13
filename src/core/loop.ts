@@ -62,6 +62,9 @@ export interface LoopDeps {
   config: ArnessConfig;
   cwd: string;
   emit?: (event: LoopEvent) => void;
+  /** Extension gate. Optional and structural: core never imports `src/ext/`,
+   *  so removing every extension leaves this module compiling and running. */
+  ext?: ExtToolGate;
   /** Append the savings row here; a failure is reported, never fatal. */
   ledgerPath?: string;
   systemPrompt?: string;
@@ -72,6 +75,19 @@ export interface LoopDeps {
   totals?: SessionTotals;
   /** Extra optimizer options (tests, dry snapshots). */
   optimize?: Partial<OptimizeOptions>;
+}
+
+export type StreamKind = "text" | "reasoning" | "tool_call";
+
+export interface ExtToolGate {
+  turnStart(input: string): void | Promise<void>;
+  turnEnd(usage: TurnUsage, totals: SessionTotals): void | Promise<void>;
+  checkTool(
+    name: string,
+    args: unknown,
+  ): Promise<{ veto: boolean; reason?: string }>;
+  noteTool(name: string, ok: boolean, output: string): void | Promise<void>;
+  noteStream(delta: { kind: StreamKind; chars: number; atMs: number }): void;
 }
 
 export interface TurnResult {
@@ -105,6 +121,33 @@ export function optimizeOptions(
   };
 }
 
+/** Await an extension gate call without ever breaking the turn. */
+async function gateCall(
+  gate: ExtToolGate | undefined,
+  call: (gate: ExtToolGate) => void | Promise<void>,
+): Promise<void> {
+  if (!gate) return;
+  try {
+    await call(gate);
+  } catch {
+    // extensions are optional: a failing gate is reported by the bus, never here
+  }
+}
+
+/** Veto check. Fail-open: any gate failure allows the call. */
+async function gateCheck(
+  gate: ExtToolGate | undefined,
+  name: string,
+  args: unknown,
+): Promise<{ veto: boolean; reason?: string }> {
+  if (!gate) return { veto: false };
+  try {
+    return await gate.checkTool(name, args);
+  } catch {
+    return { veto: false };
+  }
+}
+
 export async function runTurn(
   deps: LoopDeps,
   input: string,
@@ -129,6 +172,7 @@ export async function runTurn(
   let firstTokenAt: number | null = null;
 
   emit({ type: "turn_start", input });
+  await gateCall(deps.ext, (g) => g.turnStart(input));
   await deps.session.appendEvent("user_message", { text: input });
   // Once per turn, not per step: the ledger only grows at the end of a step, so
   // the request stays byte-identical across the steps of one turn. The same read
@@ -182,6 +226,15 @@ export async function runTurn(
             emit({ type: "reasoning_delta", delta });
           else if (delta.type === "text") emit({ type: "text_delta", delta });
           else emit({ type: "tool_call_delta", delta }); // argument fragments, never answer text
+          try {
+            deps.ext?.noteStream({
+              kind: delta.type,
+              chars: delta.size,
+              atMs: delta.at,
+            });
+          } catch {
+            // observer-only: the stream never waits on extensions
+          }
         },
       });
       const endedAt = now();
@@ -245,11 +298,17 @@ export async function runTurn(
         for (const call of calls) {
           if (deps.signal?.aborted || truncated) break;
           emit({ type: "tool_call", call });
-          const outcome = await deps.registry.run(
-            call.name,
-            call.args,
-            toolCtx,
-          );
+          // The sole veto gate: a veto skips exactly this run and writes a
+          // reasoned ok:false result. Siblings are unaffected.
+          const verdict = await gateCheck(deps.ext, call.name, call.args);
+          const outcome =
+            verdict.veto === true
+              ? {
+                  ok: false,
+                  output:
+                    verdict.reason ?? `blocked by extension: ${call.name}`,
+                }
+              : await deps.registry.run(call.name, call.args, toolCtx);
           emit({
             type: "tool_result",
             name: call.name,
@@ -262,6 +321,9 @@ export async function runTurn(
             ok: outcome.ok,
             output: outcome.output,
           });
+          await gateCall(deps.ext, (g) =>
+            g.noteTool(call.name, outcome.ok, outcome.output),
+          );
           ran.add(call);
         }
       } catch (err) {
@@ -412,6 +474,8 @@ export async function runTurn(
     });
     emit({ type: "aborted", reason: "signal" });
   }
+
+  await gateCall(deps.ext, (g) => g.turnEnd(rolled, turnDone));
 
   return {
     text,

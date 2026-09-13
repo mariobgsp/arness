@@ -299,7 +299,10 @@ test("child registry honors the role allowlist, task never included", () => {
     filterChildTools(all, { tools: ["task"] }).map((t) => t.name),
     [],
   );
-  assert.deepEqual(filterChildTools(all, { tools: [] }).map((t) => t.name), []);
+  assert.deepEqual(
+    filterChildTools(all, { tools: [] }).map((t) => t.name),
+    [],
+  );
 });
 
 test("task caps model timeoutMs instead of blocking for hours", async (t) => {
