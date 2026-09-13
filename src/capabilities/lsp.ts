@@ -270,6 +270,12 @@ export interface LspClient {
   lastUsed: number;
   onExit: (() => void) | null;
   exited: boolean;
+  /**
+   * Orderly shutdown in progress. Exit/error events during it are expected,
+   * not crashes — without this, a clean exit races the shutdown path and
+   * poisons the server for reuse.
+   */
+  stopping: boolean;
 }
 
 export interface LspManager {
@@ -317,6 +323,15 @@ export interface FrameParser {
  * thrown. Headers parse case-insensitively; a frame without Content-Length is
  * malformed.
  */
+/**
+ * Bound on a single frame that has not yet completed. A header claiming
+ * gigabytes (or a headerless flood) that never finishes would wedge this
+ * client's stream forever, with every later byte queueing behind it. 8MB is far
+ * above any legitimate single LSP message; exceeding it drops the buffer and
+ * counts it, and the strikes rule decides whether the server survives.
+ */
+const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+
 export function createFrameParser(): FrameParser {
   let buf = Buffer.alloc(0);
   let malformed = 0;
@@ -329,6 +344,11 @@ export function createFrameParser(): FrameParser {
     push(chunk: Buffer): Json[] {
       const out: Json[] = [];
       buf = Buffer.concat([buf, chunk]);
+      if (buf.length > MAX_FRAME_BYTES) {
+        buf = Buffer.alloc(0);
+        malformed++;
+        return out;
+      }
       for (;;) {
         const sep = buf.indexOf("\r\n\r\n");
         if (sep < 0) return out;
@@ -348,6 +368,9 @@ export function createFrameParser(): FrameParser {
         if (buf.length < sep + 4 + len) return out; // partial: wait, not parse
         const body = buf.subarray(sep + 4, sep + 4 + len).toString("utf8");
         buf = buf.subarray(sep + 4 + len);
+        // Release the parent allocation once drained: subarray views pin it for
+        // the parser's whole life otherwise.
+        if (buf.length === 0) buf = Buffer.alloc(0);
         try {
           const msg: unknown = JSON.parse(body);
           if (isRecord(msg)) out.push(msg);
@@ -595,6 +618,13 @@ function posChar(x: unknown): number | null {
  * Normalize `Location|Location[]|LocationLink[]` to
  * `path:line:col [-> selection]` lines, 1-based, target fields for links.
  */
+/**
+ * Unknown block shapes fold to "no definition found", indistinguishable from a
+ * genuine null. Deliberate: failing the call would break navigation on quirky
+ * but working servers over garbage that is rare in practice. If that trade ever
+ * looks wrong, this function is the place it changes — not the tool, which
+ * correctly reports what it was given.
+ */
 export function normalizeDefinition(result: unknown): string[] {
   const items =
     result === null ? [] : Array.isArray(result) ? result : [result];
@@ -755,11 +785,13 @@ function markDead(mgr: LspManager, cl: LspClient, reason: string): void {
     cl.onExit = null;
   }
   cl.dead = reason;
-  mgr.dead.set(cl.server, reason);
+  // Keyed by server-plus-root: one root's crash must not disable a healthy
+  // sibling root of the same server.
+  mgr.dead.set(keyOf(cl.server, cl.root), reason);
   failAllPending(cl, new UnavailableError(reason));
   killChild(cl);
   // Siblings untouched: only this client leaves the map. The next getOrStart
-  // for the same server fails fast off mgr.dead without spawning.
+  // for the same server-plus-root fails fast off mgr.dead without spawning.
   mgr.clients.delete(keyOf(cl.server, cl.root));
 }
 
@@ -798,7 +830,9 @@ function attachChild(mgr: LspManager, cl: LspClient): void {
   });
   const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
     cl.exited = true;
-    if (cl.dead) return; // intentional shutdown or already marked
+    // Intentional shutdown (or already marked): an exit during shutdownClient is
+    // expected, and treating it as a crash would poison the server for reuse.
+    if (cl.dead || cl.stopping) return;
     const reason =
       code === null
         ? signal === null
@@ -809,6 +843,7 @@ function attachChild(mgr: LspManager, cl: LspClient): void {
   };
   child.on("exit", onExit);
   child.on("error", (err: Error) => {
+    if (cl.stopping) return; // racing a shutdown we asked for: not a crash
     const msg =
       (err as NodeJS.ErrnoException).code === "ENOENT"
         ? "spawn ENOENT"
@@ -854,7 +889,7 @@ export async function getOrStart(
   server: string,
   root: string,
 ): Promise<LspClient> {
-  const deadReason = mgr.dead.get(server);
+  const deadReason = mgr.dead.get(keyOf(server, root));
   if (deadReason) throw new UnavailableError(deadReason);
   const key = keyOf(server, root);
   const existing = mgr.clients.get(key);
@@ -904,6 +939,7 @@ export async function getOrStart(
     lastUsed: Date.now(),
     onExit: null,
     exited: false,
+    stopping: false,
     ready: null,
     opening: new Map(),
   };
@@ -917,7 +953,7 @@ export async function getOrStart(
     });
   } catch {
     const reason = "spawn failed";
-    mgr.dead.set(server, reason);
+    mgr.dead.set(keyOf(server, root), reason);
     throw new UnavailableError(reason);
   }
   cl.child = child;
@@ -974,7 +1010,6 @@ export async function resolveServerRoot(
   const server = serverForPath(absPath);
   if (!server)
     throw new UnavailableError(`no server for extension "${extname(absPath)}"`);
-  if (mgr.dead.get(server)) throw new UnavailableError(mgr.dead.get(server)!);
   const override = mgr.config.servers[server];
   if (override?.disabled === true) throw new UnavailableError("disabled");
   const table = builtinTable();
@@ -991,6 +1026,11 @@ export async function resolveServerRoot(
     }
   }
   if (!root) throw new UnavailableError(`no root for ${absPath}`);
+  // The poison is per server-plus-root and the root is only known here: a dead
+  // sibling root must not block this one. Checked last, so unknown/disabled/
+  // unrooted fail with their own reasons first.
+  const deadReason = mgr.dead.get(keyOf(server, root));
+  if (deadReason) throw new UnavailableError(deadReason);
   return { server, root };
 }
 
@@ -1014,6 +1054,10 @@ export async function ensureOpen(
   const open = (async (): Promise<string> => {
     const text = await readFile(absPath, "utf8");
     cl.versions.set(uri, 1);
+    // New generation: a server restart (or any version reset) after this open
+    // would otherwise publish v1 against a cached v10, and the stale-version
+    // rule would drop the fresh diagnostics forever.
+    cl.diags.delete(uri);
     cl.openLang.set(uri, languageId);
     sendNotification(cl, "textDocument/didOpen", {
       textDocument: { uri, languageId, version: 1, text },
@@ -1123,7 +1167,10 @@ async function runDefinition(
   }
   if (!cl.capabilities.definitionProvider)
     return { ok: false, output: `lsp ${server} does not advertise definition` };
-  if (cl.capabilities.textDocumentSync === null)
+  if (
+    cl.capabilities.textDocumentSync === null ||
+    cl.capabilities.textDocumentSync === undefined
+  )
     return { ok: false, output: `lsp ${server} does not sync documents` };
   try {
     const uri = await ensureOpen(cl, absPath);
@@ -1189,7 +1236,10 @@ async function runHover(
   }
   if (!cl.capabilities.hoverProvider)
     return { ok: false, output: `lsp ${server} does not advertise hover` };
-  if (cl.capabilities.textDocumentSync === null)
+  if (
+    cl.capabilities.textDocumentSync === null ||
+    cl.capabilities.textDocumentSync === undefined
+  )
     return { ok: false, output: `lsp ${server} does not sync documents` };
   try {
     const uri = await ensureOpen(cl, absPath);
@@ -1336,6 +1386,7 @@ export async function shutdownClient(
   mgr: LspManager,
   cl: LspClient,
 ): Promise<void> {
+  cl.stopping = true;
   if (cl.onExit) {
     process.removeListener("exit", cl.onExit);
     cl.onExit = null;
@@ -1349,7 +1400,7 @@ export async function shutdownClient(
   if (!child) {
     if (!cl.dead) {
       cl.dead = "never spawned";
-      mgr.dead.set(cl.server, cl.dead);
+      mgr.dead.set(keyOf(cl.server, cl.root), cl.dead);
     }
     failAllPending(cl, new UnavailableError(cl.dead));
     return;

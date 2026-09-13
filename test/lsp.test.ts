@@ -129,6 +129,7 @@ function stubClient(): LspClient {
     lastUsed: 0,
     onExit: null,
     exited: false,
+    stopping: false,
     ready: null,
     opening: new Map(),
   };
@@ -243,7 +244,11 @@ test("init timeout marks dead without ever sending initialized", async () => {
     assert.match(out.output, /timed out after 10000ms/);
     pid.current = [...mgr.clients.values()][0]?.child?.pid ?? 0;
     void pid;
-    assert.match(mgr.dead.get("python") ?? "", /initialize timed out/);
+    // Dead is keyed by server-plus-root: one root's death must not poison a sibling.
+    const deadEntry = [...mgr.dead.entries()].find(([k]) =>
+      k.startsWith("python:"),
+    );
+    assert.match(deadEntry?.[1] ?? "", /initialize timed out/);
     const text = await readFile(log, "utf8");
     assert.ok(text.includes("initialize"));
     assert.ok(!text.includes("initialized")); // never sent
@@ -654,6 +659,11 @@ test("pending cap: the 33rd in-flight call fails fast, never throws", async () =
     const last = results[32] as { ok: boolean; output: string };
     assert.equal(last?.ok, false);
     assert.match(last?.output ?? "", /overloaded/);
+    assert.equal(
+      mgr.clients.size,
+      1,
+      "all 33 calls share one client; without the synchronous register each would have spawned its own",
+    );
     for (const r of results.slice(0, 32)) assert.equal(r, "pending"); // still hung, none threw
   } finally {
     await stopLspServers(mgr);
@@ -813,6 +823,108 @@ test("shutdown order: didClose-all, shutdown, exit; stop leaves no child", async
     await stopLspServers(mgr);
   }
   assert.equal(childAlive(pid), false);
+});
+
+test("an idled-out server is reusable, not poisoned", async () => {
+  // The attach exit handler used to mark orderly shutdowns dead, so the next
+  // use failed "unavailable: exit code 0". Idling out must leave reuse clean.
+  // (Full stop unregisters the tools by design, so reuse-after-stop is a
+  // re-start, not a respawn — the idle path is the realistic reuse case.)
+  const { dir, log, file } = await pyRoot();
+  const registry = new ToolRegistry();
+  const mgr = await start(registry, dir, log, [], {}, 100);
+  try {
+    const first = await registry.run(
+      "lsp.definition",
+      { path: file, line: 1, character: 1 },
+      ctx(dir),
+    );
+    assert.equal(first.ok, true);
+    await new Promise((r) => setTimeout(r, 300));
+    await idleSweep(mgr);
+    assert.equal(mgr.clients.size, 0);
+    const second = await registry.run(
+      "lsp.definition",
+      { path: file, line: 1, character: 1 },
+      ctx(dir),
+    );
+    assert.equal(second.ok, true);
+  } finally {
+    await stopLspServers(mgr);
+  }
+});
+
+test("one root's death does not disable a sibling root", async () => {
+  // Dead is keyed by server-plus-root. Killing root A must not poison root B.
+  const a = await pyRoot();
+  const b = await pyRoot();
+  const registry = new ToolRegistry();
+  const mgr = await start(registry, a.dir, a.log, []);
+  try {
+    const first = await registry.run(
+      "lsp.definition",
+      { path: a.file, line: 1, character: 1 },
+      ctx(a.dir),
+    );
+    assert.equal(first.ok, true);
+    const pid = [...mgr.clients.values()].find((c) => c.root === a.dir)?.child
+      ?.pid;
+    assert.ok(pid, "root A has a live child");
+    process.kill(pid, "SIGKILL");
+    await waitFor(
+      async () =>
+        [...mgr.clients.values()].find((c) => c.root === a.dir)?.dead !== null,
+    );
+    const second = await registry.run(
+      "lsp.definition",
+      { path: b.file, line: 1, character: 1 },
+      ctx(b.dir),
+    );
+    assert.equal(second.ok, true, "root B survives root A's death");
+    const third = await registry.run(
+      "lsp.definition",
+      { path: a.file, line: 1, character: 1 },
+      ctx(a.dir),
+    );
+    assert.equal(third.ok, false);
+    assert.match(third.output, /unavailable/);
+  } finally {
+    await stopLspServers(mgr);
+  }
+});
+
+test("a version reset after a fresh open is accepted, not dropped as stale", async () => {
+  // Without the generation reset on open, a restart publishing v1 against a
+  // cached v10 would be dropped as stale forever.
+  const { dir, log, file } = await pyRoot();
+  const registry = new ToolRegistry();
+  const mgr = await start(registry, dir, log, []);
+  const diag = (message: string): Record<string, unknown> => ({
+    range: {
+      start: { line: 0, character: 0 },
+      end: { line: 0, character: 1 },
+    },
+    message,
+    severity: 1,
+  });
+  try {
+    const cl = await getOrStart(mgr, "python", dir);
+    const uri = await ensureOpen(cl, file);
+    handleDiagnostics(cl, { uri, version: 10, diagnostics: [diag("v10")] });
+    assert.equal(cl.diags.get(uri)?.version, 10);
+    // Simulate the server restarting: versions restart at 1.
+    cl.versions.delete(uri);
+    cl.openLang.delete(uri);
+    await ensureOpen(cl, file);
+    handleDiagnostics(cl, { uri, version: 1, diagnostics: [diag("v1")] });
+    assert.equal(cl.diags.get(uri)?.version, 1);
+    assert.equal(
+      (cl.diags.get(uri)?.diagnostics[0] as { message?: string })?.message,
+      "v1",
+    );
+  } finally {
+    await stopLspServers(mgr);
+  }
 });
 
 test("rust without Cargo.toml fails fast without spawning", async () => {
