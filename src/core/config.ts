@@ -32,6 +32,7 @@ export interface OptimizerConfig {
 }
 
 export interface ArnessConfig {
+  mcp: McpConfig;
   model: string;
   provider: string;
   baseUrl: string;
@@ -60,9 +61,23 @@ export interface NoticesConfig {
   cacheMiss: boolean;
 }
 
+export interface McpServerConfig {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  /** Overrides the default 60s `tools/call` timeout only. Null = default. */
+  timeoutMs: number | null;
+  disabled: boolean;
+}
+
+export interface McpConfig {
+  servers: Record<string, McpServerConfig>;
+}
+
 export class ConfigError extends Error {}
 
 const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
+  mcp: { servers: {} },
   model: "deepseek/deepseek-v4-flash",
   provider: "openai",
   baseUrl: "http://127.0.0.1:20128/v1",
@@ -123,6 +138,7 @@ function mergeFile(
     notices: { ...base.notices },
     theme: { ...base.theme },
     modelLimits: { ...base.modelLimits },
+    mcp: { servers: { ...base.mcp.servers } },
   };
   const str = (key: "model" | "provider" | "baseUrl" | "apiKey"): void => {
     const v = raw[key];
@@ -180,6 +196,56 @@ function mergeFile(
         contextWindow: v.contextWindow,
         maxOutputTokens: v.maxOutputTokens,
       };
+    }
+  }
+  if (raw.mcp !== undefined) {
+    if (!isRecord(raw.mcp))
+      throw new ConfigError(`bad config ${path}: "mcp" must be an object`);
+    if (raw.mcp.servers !== undefined) {
+      if (!isRecord(raw.mcp.servers))
+        throw new ConfigError(
+          `bad config ${path}: "mcp.servers" must be an object`,
+        );
+      for (const [server, entry] of Object.entries(raw.mcp.servers)) {
+        if (!isRecord(entry))
+          throw new ConfigError(
+            `bad config ${path}: "mcp.servers["${server}"]" must be an object`,
+          );
+        if (typeof entry.command !== "string" || entry.command === "")
+          throw new ConfigError(
+            `bad config ${path}: "mcp.servers["${server}"].command" must be a non-empty string`,
+          );
+        const args = entry.args ?? [];
+        if (!Array.isArray(args) || !args.every((a) => typeof a === "string"))
+          throw new ConfigError(
+            `bad config ${path}: "mcp.servers["${server}"].args" must be an array of strings`,
+          );
+        const env = entry.env ?? {};
+        if (
+          !isRecord(env) ||
+          !Object.values(env).every((v) => typeof v === "string")
+        )
+          throw new ConfigError(
+            `bad config ${path}: "mcp.servers["${server}"].env" must be a string map`,
+          );
+        const timeoutMs = entry.timeoutMs ?? null;
+        if (timeoutMs !== null && typeof timeoutMs !== "number")
+          throw new ConfigError(
+            `bad config ${path}: "mcp.servers["${server}"].timeoutMs" must be a number`,
+          );
+        const disabled = entry.disabled ?? false;
+        if (typeof disabled !== "boolean")
+          throw new ConfigError(
+            `bad config ${path}: "mcp.servers["${server}"].disabled" must be a boolean`,
+          );
+        out.mcp.servers[server] = {
+          command: entry.command,
+          args: [...args],
+          env: { ...(env as Record<string, string>) },
+          timeoutMs,
+          disabled,
+        };
+      }
     }
   }
   if (raw.theme !== undefined) {

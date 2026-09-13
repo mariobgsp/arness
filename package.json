@@ -11,7 +11,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test",
+    "test": "node --test test/*.test.ts",
     "check": "node scripts/check-names.mjs",
     "verify": "node --run check && node --run typecheck && node --run test"
   },

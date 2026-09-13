@@ -109,6 +109,11 @@ export class ToolRegistry {
     return this.#tools.has(name);
   }
 
+  /** Remove one tool by name. No-op when absent; for capability re-lists. */
+  unregister(name: string): void {
+    this.#tools.delete(name);
+  }
+
   get(name: string): Tool | undefined {
     return this.#tools.get(name);
   }

@@ -23,6 +23,7 @@ import {
   type LedgerRow,
 } from "./optimizer/report.ts";
 import { createOpenAIProvider } from "./providers/openai.ts";
+import { startMcpServers, stopMcpServers } from "./capabilities/mcp.ts";
 import { bashTool } from "./tools/bash.ts";
 import { editTool, readTool, writeTool } from "./tools/fs.ts";
 import { ToolRegistry } from "./tools/registry.ts";
@@ -236,22 +237,27 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
     cwd: cfg.cwd,
   });
   const registry = buildRegistry();
-  return startTui(
-    {
-      session,
-      provider: createOpenAIProvider({
-        baseUrl: cfg.baseUrl,
-        apiKey: cfg.apiKey,
-      }),
-      registry,
-      config: cfg,
-      ledgerPath: ledgerPath(cfg.stateDir),
-      systemPrompt: DEFAULT_SYSTEM_PROMPT,
-      contextWindow: limits.contextWindow,
-      themeMode: cfg.theme.mode,
-    },
-    { debug: cli.debug, verbose: cli.debug },
-  );
+  const mcp = await startMcpServers(cfg.mcp, registry);
+  try {
+    return await startTui(
+      {
+        session,
+        provider: createOpenAIProvider({
+          baseUrl: cfg.baseUrl,
+          apiKey: cfg.apiKey,
+        }),
+        registry,
+        config: cfg,
+        ledgerPath: ledgerPath(cfg.stateDir),
+        systemPrompt: DEFAULT_SYSTEM_PROMPT,
+        contextWindow: limits.contextWindow,
+        themeMode: cfg.theme.mode,
+      },
+      { debug: cli.debug, verbose: cli.debug },
+    );
+  } finally {
+    await stopMcpServers(mcp);
+  }
 }
 
 async function printSavings(cfg: ArnessConfig): Promise<number> {
@@ -271,12 +277,14 @@ async function runPrint(
     cwd: cfg.cwd,
   });
   const registry = buildRegistry();
+  const mcp = await startMcpServers(cfg.mcp, registry);
   const tools = registry
     .specs()
     .map((t) => t.name)
     .join(", ");
 
   if (cli.dryRun) {
+    await stopMcpServers(mcp);
     await session.appendEvent("user_message", { text: prompt });
     const { request, report } = buildRequest(
       session,
@@ -390,12 +398,13 @@ async function runPrint(
       },
     },
     prompt,
-    () => {
+    async () => {
       // process-wide state: the printer and the SIGINT handler are cleaned up on
       // the way out whatever the turn did
       out.stop();
       status.stop();
       process.off("SIGINT", onSigint);
+      await stopMcpServers(mcp);
     },
   );
 
@@ -430,7 +439,7 @@ let failure = "";
 async function runTurnWithCleanup(
   deps: Parameters<typeof runTurn>[0],
   prompt: string,
-  cleanup: () => void,
+  cleanup: () => void | Promise<void>,
 ): Promise<TurnResult | null> {
   try {
     return await runTurn(deps, prompt);
@@ -438,7 +447,7 @@ async function runTurnWithCleanup(
     failure = err instanceof Error ? err.message : String(err);
     return null;
   } finally {
-    cleanup();
+    await cleanup();
   }
 }
 

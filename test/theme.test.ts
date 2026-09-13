@@ -4,7 +4,13 @@ import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BUILTINS, TOKENS, loadTheme, paint, parseTomlScalars } from "../src/tui/theme.ts";
+import {
+  BUILTINS,
+  TOKENS,
+  loadTheme,
+  paint,
+  parseTomlScalars,
+} from "../src/tui/theme.ts";
 
 function envNoOmarchy(): Record<string, string | undefined> {
   return {
