@@ -1,0 +1,205 @@
+# arness — context
+
+A local, personal AI coding harness. CLI, self-contained, lean by construction.
+
+Written for agents and for future-me. Vocabulary first, then the boundaries that
+stop this from turning into the thing it replaces.
+
+## Why this exists
+
+A harness you own is one you can change. arness is deliberately independent: own
+extension contract, own asset formats, own storage, no compatibility shim with
+anything else. Two things it does that a conventional harness does not:
+
+1. **Fork instead of compaction.** Context never gets summarized and thrown away;
+   you branch from an earlier event and continue, with the old branch intact.
+2. **Native prompt-cache and token optimization.** The local `routre` gateway is
+   absorbed — arness speaks the provider wire formats itself, with routre as a
+   base URL until the native implementation covers it, then routre is retired.
+
+## Vocabulary
+
+- **Event** — immutable record appended to a session log. The only thing ever
+  written. Kinds: `user_message`, `assistant_message`, `tool_call`, `tool_result`,
+  `usage`, `fork`, `branch_switch`, `note`, `error`.
+- **Session** — one append-only JSONL log of Events, plus its branch table.
+  The unit of storage on disk.
+- **Branch** — a named pointer `{id, headEventId, parentBranchId, forkedAtEventId}`
+  into a session log. The live conversation is always some branch.
+- **Fork** — creating a new Branch from any prior Event. No message copying, no
+  summarization, no loss. **This replaces compaction.**
+- **Turn** — one assistant cycle: build request → stream → collect tool calls →
+  run them → append results. A turn emits Events; it does not own state.
+- **Context view** — the message array materialized for a Branch. Always
+  materialized *through* the optimizer, never assembled ad hoc.
+- **Optimizer** — two concerns behind one seam: *cache optimizer* (stable prompt
+  prefix + provider cache breakpoints) and *token optimizer* (dedup, budget,
+  prune). Both must report measurable savings.
+- **Provider** — wire adapter (openai-compatible, anthropic). Base URL may point at
+  a vendor directly or at routre; nothing else in arness knows the difference.
+- **Tool** — model-invocable function with a schema. Owned by core, by a
+  capability, or by an extension. One registry, one namespace rule.
+- **Capability** — a core-built subsystem that surfaces tools or status: MCP, LSP,
+  browser search, agent delegation, token accounting, memory. **Core, not
+  extensions.**
+- **Extension** — user-authored module registering tools/commands/hooks. Always
+  optional; removing every extension must leave a fully working harness.
+
+## Boundaries (the load-bearing rule)
+
+    core  = loop, session store, context view, providers, tools, TUI,
+            capabilities (incl. memory and token accounting)
+    ext   = optional plugins; never required, never a core dependency
+
+Browser search and agent/subagent delegation are **capabilities** — born with the
+harness. Extensions exist for your additions, and for third-party integration later.
+
+## Locked decisions
+
+1. **Runtime: node v26.8.1 with native TS type-stripping. No bundler, no build step.**
+   Node is already installed and strips types by default, `node --test` is built in,
+   and `tsconfig` covers checking. A compiled single-binary approach would add roughly
+   89 MB of runtime for a personal CLI that already has a runtime. Consequences
+   accepted: ESM only, real `.ts` extensions on relative imports, and **erasable syntax
+   only** (no enum, namespace, parameter properties, decorators), enforced by
+   `erasableSyntaxOnly` plus a `tsc --noEmit` check. `typescript` is the only
+   devDependency.
+2. **Own extension API.** No compatibility shim with any other harness. Port existing
+   local extensions by hand; inherit no foreign contracts.
+3. **Own asset formats** for skills, prompts, roles and memory. Foreign frontmatter
+   keys are preserved in a `meta` bag rather than dropped, so nothing is silently lost
+   — but arness reads its own directories and never another harness's.
+4. **Sessions: append-only event log, fork by pointer.** One JSONL per session; a fork
+   is a new branch reference (no copying). This makes instant forks cheap, keeps disk
+   flat, and makes prompt-prefix stability natural.
+5. **Forking is the context strategy.** Compaction is not the default and not in v0.
+   If context gets long, fork from an earlier event and continue; the old branch stays.
+6. **routre is absorbed, then retired.** arness speaks provider wire formats directly
+   and can point its base URL at routre meanwhile. Once native cache + token
+   optimization covers it, routre is switched off.
+7. **Optimization is measured, not asserted.** Every optimizer reports tokens
+   before/after and cache-hit influence, or it does not ship.
+8. **Theme by template, not by reimplementation.** arness reads the staged omarchy
+   theme for the ~12 tokens it actually uses, with fallbacks, and ships an
+   `arness.json.tpl` under `~/.config/omarchy/themed/` so omarchy themes it like any
+   other application. Reimplementing the full token cascade is out of scope;
+   `omarchy-theme-color --all` is the golden reference.
+9. **Optimizer scope = cache breakpoints + prefix stability + tool-output compression
+   - max_tokens clamp.** In-flight coalescing is **deferred on evidence**: the local
+   gateway ran for a long time without it and still left prompt caching disabled, so
+   the unbuilt feature was never the bottleneck. The ledger counts duplicate request
+   bodies; if it shows >=1% wasted tokens, adding coalescing is about ten lines.
+10. **Token accounting is core.** Live tokens/s, time-to-first-token, per-turn
+    in/out/cache/reasoning, context-used %, and session totals are built in. Estimate
+    from `chars/4` with a `~` marker until provider usage lands, then switch to real
+    numbers; count reasoning tokens as output; throttle status updates to ~100 ms.
+    Two consequences: the provider stream callback must expose a first-token timestamp
+    and per-delta sizes, and **there is exactly one `chars/4` estimator in the
+    codebase** — the optimizer and the counter share it or the numbers will disagree.
+11. **Zero foreign references.** No code, config, default, runtime path, identifier,
+    user-facing string or document in this repository names another harness. A guard
+    (`scripts/check-names.mjs`) fails the repo if one appears. Decisions here are
+    stated on their own reasoning, never on "the other one does X".
+
+## Memory and auto-learn (locked)
+
+**Store.** arness owns its memory: `~/.local/state/arness/memory/{MEMORY.md,USER.md}`.
+Independent by default — no foreign store is read or written unless configured. A
+config hook (`memory.adopt: [{name, path, mode: "read"|"readwrite"}]`) lets you attach
+an external store you already keep, which is the *only* way a foreign memory file
+enters the picture. Two targets, both written by the model's own tool: `memory`
+(environment, conventions, lessons) and `user` (who the user is).
+
+**Write path.** A `memory` tool with `add`/`replace`/`remove`/`list`, section-delimited
+entries, char-capped (`memory` 2200, `user` 1375). The cap *is* the consolidation
+engine: an over-budget add returns an error listing current entries and demands a
+single merged batch, with a per-turn failure cap of 3 so a stubborn model cannot loop.
+Exact-duplicate adds are rejected. Provenance (session id, branch id, event id, tool
+name) **is** persisted per entry — this is the thing most wanted when recall goes
+wrong, and it is cheap to keep. External-write drift guard: if the file changed outside
+arness, refuse the blind rewrite, write a `.bak`, and surface it. An unreadable file is
+an error, never treated as empty.
+
+**Injection.** A **frozen snapshot** rendered into the system prompt at session start
+and never mutated mid-session — mutating it would invalidate the prompt prefix every
+turn. New memories land on disk immediately and appear in context next session, or on
+explicit reload. These two rules together are what keeps memory from fighting the cache
+optimizer.
+
+**Auto-learn.** A counter-gated post-turn **review branch**: fork the session at the
+current event, run a bounded extraction pass whose only writable tool is `memory`, and
+append its result as events on that branch. Facts and preferences only — no skill
+authoring in v0. Default ON, hard-capped: turn counter, max provider calls, an
+input-token budget, skipped on trivial prompts, inside subagents, and on interrupted
+turns. Because a fork is a pointer and the prefix is stable, the review reads a warm
+cache **by construction** rather than by special-casing — that is what makes this cheap
+here. Every review writes a ledger row, so `/savings` reports what auto-learn cost and
+what it produced.
+
+**Feedback.** Memory gets accounting: each entry tracks injection count and last-selected
+turn, and the ledger records whether each review yielded anything. An entry never
+selected, and a review that never writes, are both visible — the signal for tuning
+cadence or switching it off.
+
+**Scope.** Global only. No per-project memory in v0.
+
+## Recon findings (answered — do not re-derive)
+
+**No MCP and no LSP exist in the tooling on this machine.** Both are new builds for
+arness, not ports. The diagnostics tooling you use today is a standalone package, not
+part of any harness core.
+
+**A conventional harness's agent loop is small** — roughly 120 lines of pure logic
+(stream, collect tool calls, execute, append, repeat). Nothing about it justifies a
+framework.
+
+**Its TUI is a hand-written ANSI renderer** with ~16 ms render coalescing, and it is by
+far the largest surface in the codebase. That is where lean pays off most.
+
+**Compaction** triggers when context exceeds roughly `window − 16k` tokens, keeping the
+most recent ~20k tokens via an LLM summary. arness replaces this with fork-by-pointer.
+
+**Wire contract (verified live, not inferred).** Fixtures committed at
+`test/fixtures/sse-text.txt` and `test/fixtures/sse-toolcall.txt`:
+
+- **`usage` is a hybrid object** — OpenAI and Anthropic shapes in the *same* response:
+  `prompt_tokens_details.cached_tokens` **and** `cache_creation_input_tokens`, plus
+  `completion_tokens_details.reasoning_tokens`. Read both dialects; tolerate absence.
+- **Reasoning arrives in its own field**, not in `content`. An adapter reading only
+  `content` silently emits nothing on reasoning-heavy turns.
+- **`reasoning_tokens` count against `max_tokens`.** Empirically `max_tokens: 16`
+  produced 16 reasoning tokens, 0 content, `finish_reason: "length"`. Hence the clamp
+  floor, and reasoning needs its own budget separate from the answer budget.
+- **Streamed tool-call arguments arrive as fragments** to be concatenated (`{`, `"`,
+  `path`, …); `id` and `name` appear only on the first chunk.
+- **The echoed `model` field can change mid-stream** — do not trust the first chunk, and
+  do not use it as a cache key. This is fallback routing in action, and it is exactly
+  why the `max_tokens` clamp exists.
+- Both bare and prefixed model ID forms are accepted by the local gateway.
+
+**Machine.** 14 GB RAM (9.8 free), 16 cores, node v26.8.1, no bun.
+
+**Local assets worth importing:** skills ~456K, extensions ~148K, agent roles ~28K,
+memory ~540K. Three of four local extensions import a foreign runtime package and must
+be **rewritten** onto arness's API rather than ported. Role frontmatter carries foreign
+keys that a naive loader drops — hence the `meta` bag. One extension ships a Python
+daemon and is not a pure-TS asset.
+
+## Non-goals
+
+Not v0, and not to be smuggled in early: plugin marketplace, multi-user or remote
+sessions, cloud sync, a web UI, a database, a service framework, config compatibility
+with any other harness. No dependency without a written justification in the plan.
+
+## Layout (provisional — the planner confirms)
+
+    src/main.ts            entry: parse args, wire core
+    src/core/              loop, session, context, config, tokens
+    src/providers/         wire adapters
+    src/tools/             registry + built-ins
+    src/capabilities/      mcp, lsp, search, agents, memory
+    src/optimizer/         the request seam + RTK + savings ledger
+    src/tui/               render + theme (omarchy)
+    src/ext/               extension contract — the only stable public seam
+    assets/                imported skills, prompts, roles, omarchy template
+    scripts/check-names.mjs  guard: no foreign harness references

@@ -1,0 +1,17 @@
+{
+  "name": "arness",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": { "arness": "bin/arness" },
+  "engines": { "node": ">=26" },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test",
+    "check": "node scripts/check-names.mjs",
+    "verify": "node --run check && node --run typecheck && node --run test"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

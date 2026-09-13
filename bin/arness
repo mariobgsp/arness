@@ -1,0 +1,3 @@
+#!/bin/sh
+# arness launcher: node runs the TypeScript entry directly (no build step).
+exec node "$(dirname "$0")/../src/main.ts" "$@"

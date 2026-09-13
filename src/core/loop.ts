@@ -1,0 +1,298 @@
+/**
+ * One turn: optimize -> stream -> tools -> events -> repeat until no tool call.
+ *
+ * One `emit` seam: the printer, the savings ledger and (later) extension hooks
+ * are all subscribers. A turn owns no state; it appends Events. Abort is checked
+ * at every await point and an aborted turn appends an event instead of throwing
+ * out of the loop.
+ */
+
+import { resolveLimits, type ArnessConfig } from "./config.ts";
+import {
+  addUsage,
+  countTurn,
+  deriveTurnUsage,
+  emptyTotals,
+  rollUp,
+  type SessionTotals,
+  type TurnUsage,
+} from "./tokens.ts";
+import type { Session } from "./session.ts";
+import type {
+  Provider,
+  StreamDelta,
+  WireToolCall,
+} from "../providers/types.ts";
+import {
+  buildRequest,
+  type OptimizeOptions,
+  type RequestReport,
+} from "../optimizer/index.ts";
+import {
+  appendLedger,
+  ledgerRow,
+  type LedgerRow,
+} from "../optimizer/report.ts";
+import type { ToolContext, ToolRegistry } from "../tools/registry.ts";
+
+export type LoopEvent =
+  | { type: "turn_start"; input: string }
+  | { type: "optimized"; report: RequestReport }
+  | { type: "reasoning_delta"; delta: StreamDelta }
+  | { type: "text_delta"; delta: StreamDelta }
+  | { type: "tool_call_delta"; delta: StreamDelta }
+  | { type: "tool_call"; call: WireToolCall }
+  | { type: "tool_result"; name: string; ok: boolean; output: string }
+  | {
+      type: "usage";
+      usage: TurnUsage;
+      totals: SessionTotals;
+      ledger: LedgerRow | null;
+    }
+  | { type: "aborted"; reason: string }
+  | { type: "error"; message: string };
+
+export interface LoopDeps {
+  provider: Provider;
+  session: Session;
+  registry: ToolRegistry;
+  config: ArnessConfig;
+  cwd: string;
+  emit?: (event: LoopEvent) => void;
+  /** Append the savings row here; a failure is reported, never fatal. */
+  ledgerPath?: string;
+  systemPrompt?: string;
+  maxSteps?: number;
+  signal?: AbortSignal;
+  now?: () => number;
+  /** Running session totals, carried across turns by the caller. */
+  totals?: SessionTotals;
+  /** Extra optimizer options (tests, dry snapshots). */
+  optimize?: Partial<OptimizeOptions>;
+}
+
+export interface TurnResult {
+  text: string;
+  usage: TurnUsage;
+  totals: SessionTotals;
+  steps: number;
+  toolCalls: number;
+  aborted: boolean;
+}
+
+export function optimizeOptions(
+  cfg: ArnessConfig,
+  extra: Partial<OptimizeOptions> = {},
+): OptimizeOptions {
+  const limits = resolveLimits(cfg.model, cfg.modelLimits);
+  return {
+    model: cfg.model,
+    maxInputTokens: limits.contextWindow,
+    maxOutputTokens: limits.maxOutputTokens,
+    tailBreakpoint: cfg.optimizer.tailBreakpoint,
+    maxTokensFloor: cfg.optimizer.maxTokensFloor,
+    reserveTokens: cfg.optimizer.reserveTokens,
+    rtk: cfg.optimizer.rtk,
+    ...(cfg.maxTokens === null ? {} : { requestedMaxTokens: cfg.maxTokens }),
+    ...extra,
+  };
+}
+
+export async function runTurn(
+  deps: LoopDeps,
+  input: string,
+): Promise<TurnResult> {
+  const emit = deps.emit ?? ((): void => {});
+  const now = deps.now ?? ((): number => Date.now());
+  const maxSteps = Math.max(1, deps.maxSteps ?? 8);
+  const toolCtx: ToolContext = {
+    cwd: deps.cwd,
+    ...(deps.signal ? { signal: deps.signal } : {}),
+  };
+  const turnStartedAt = now();
+  let totals = deps.totals ?? emptyTotals();
+  let aborted = false;
+  let toolCalls = 0;
+  let text = "";
+  let steps = 0;
+  // Every provider call in the turn, rolled up at the end; an abort before the
+  // first step still returns a well-formed usage record.
+  const stepUsages: TurnUsage[] = [];
+  let firstTokenAt: number | null = null;
+
+  emit({ type: "turn_start", input });
+  await deps.session.appendEvent("user_message", { text: input });
+
+  for (let step = 1; step <= maxSteps; step += 1) {
+    if (deps.signal?.aborted) {
+      aborted = true;
+      break;
+    }
+    steps = step;
+    const { request, report } = buildRequest(
+      deps.session,
+      deps.session.currentBranchId,
+      {
+        ...optimizeOptions(deps.config),
+        ...(deps.systemPrompt === undefined
+          ? {}
+          : { systemPrompt: deps.systemPrompt }),
+        ...deps.optimize,
+        tools: deps.registry.specs(),
+        stream: true,
+      },
+    );
+    emit({ type: "optimized", report });
+
+    const stepStartedAt = now();
+    const streamed = await deps.provider.stream(request, deps.signal, {
+      onDelta: (delta) => {
+        if (delta.type === "reasoning")
+          emit({ type: "reasoning_delta", delta });
+        else if (delta.type === "text") emit({ type: "text_delta", delta });
+        else emit({ type: "tool_call_delta", delta }); // argument fragments, never answer text
+      },
+    });
+    const endedAt = now();
+    const usage = deriveTurnUsage({
+      model: request.model,
+      estInput: report.estInput,
+      usage: streamed.usage,
+      startedAt: stepStartedAt,
+      firstTokenAt: streamed.firstTokenAt,
+      endedAt,
+    });
+    stepUsages.push(usage);
+    if (firstTokenAt === null && streamed.firstTokenAt !== null)
+      firstTokenAt = streamed.firstTokenAt;
+    if (streamed.content !== "") text = streamed.content;
+
+    await deps.session.appendEvent("assistant_message", {
+      text: streamed.content,
+      reasoning: streamed.reasoning,
+      model: streamed.model ?? request.model,
+      stopReason: streamed.stopReason,
+      step,
+    });
+
+    const calls = streamed.toolCalls;
+    toolCalls += calls.length;
+    for (const call of calls)
+      await deps.session.appendEvent("tool_call", {
+        callId: call.id,
+        name: call.name,
+        args: call.args,
+      });
+
+    const outcomes: Array<{ call: WireToolCall; ok: boolean; output: string }> =
+      [];
+    for (const call of calls) {
+      if (deps.signal?.aborted) break;
+      emit({ type: "tool_call", call });
+      const outcome = await deps.registry.run(call.name, call.args, toolCtx);
+      emit({
+        type: "tool_result",
+        name: call.name,
+        ok: outcome.ok,
+        output: outcome.output,
+      });
+      outcomes.push({ call, ok: outcome.ok, output: outcome.output });
+    }
+    for (const outcome of outcomes) {
+      await deps.session.appendEvent("tool_result", {
+        callId: outcome.call.id,
+        name: outcome.call.name,
+        ok: outcome.ok,
+        output: outcome.output,
+      });
+    }
+
+    // usage lands last in the step: the event order the log promises is
+    // user_message -> assistant_message -> tool_call -> tool_result -> usage
+    await deps.session.appendEvent("usage", {
+      scope: "step",
+      model: usage.model,
+      step,
+      estInput: usage.estInput,
+      input: usage.input,
+      output: usage.output,
+      reasoning: usage.reasoning,
+      cachedRead: usage.cachedRead,
+      cacheWrite: usage.cacheWrite,
+      ttftMs: usage.ttftMs,
+      durationMs: usage.durationMs,
+      tokPerSec: usage.tokPerSec,
+      estimated: usage.estimated,
+      stopReason: streamed.stopReason,
+    });
+
+    const row = ledgerRow({
+      report,
+      usage,
+      sessionId: deps.session.id,
+      branchId: deps.session.currentBranchId,
+      aborted: streamed.aborted || deps.signal?.aborted === true,
+    });
+    if (deps.ledgerPath) {
+      try {
+        await appendLedger(row, deps.ledgerPath);
+      } catch (err) {
+        emit({
+          type: "error",
+          message: `ledger write failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+    totals = addUsage(totals, usage);
+    emit({ type: "usage", usage, totals, ledger: row });
+
+    if (streamed.aborted || deps.signal?.aborted === true) {
+      aborted = true;
+      break;
+    }
+    if (calls.length === 0) break;
+    if (step === maxSteps)
+      emit({
+        type: "error",
+        message: `stopped after ${maxSteps} steps with tool calls still pending`,
+      });
+  }
+
+  const turnEndedAt = now();
+  const rolled = rollUp(stepUsages, {
+    model: deps.config.model,
+    startedAt: turnStartedAt,
+    endedAt: turnEndedAt,
+    firstTokenAt,
+  });
+  // One turn-scoped usage event: the per-call rows above are what the provider
+  // charged, this is what the turn cost. It is the line print mode shows.
+  if (steps > 0) {
+    await deps.session.appendEvent("usage", {
+      scope: "turn",
+      model: rolled.model,
+      steps,
+      estInput: rolled.estInput,
+      input: rolled.input,
+      output: rolled.output,
+      reasoning: rolled.reasoning,
+      cachedRead: rolled.cachedRead,
+      cacheWrite: rolled.cacheWrite,
+      ttftMs: rolled.ttftMs,
+      durationMs: rolled.durationMs,
+      tokPerSec: rolled.tokPerSec,
+      estimated: rolled.estimated,
+      toolCalls,
+    });
+  }
+  const turnDone = countTurn(totals);
+  if (aborted) {
+    await deps.session.appendEvent("error", {
+      reason: "aborted",
+      turnMs: now() - turnStartedAt,
+    });
+    emit({ type: "aborted", reason: "signal" });
+  }
+
+  return { text, usage: rolled, totals: turnDone, steps, toolCalls, aborted };
+}

@@ -1,0 +1,243 @@
+/**
+ * Config resolution: defaults <- ~/.config/arness/arness.json <- env <- CLI.
+ * One place, so no other module ever reads process.env for a tunable.
+ * Readers tolerate unknown keys; a malformed file is a hard error, never a
+ * silent fallback to defaults (a typo in a path is not "no config").
+ */
+
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export interface ModelLimits {
+  contextWindow: number;
+  maxOutputTokens: number;
+}
+
+export interface OptimizerConfig {
+  /** Anthropic-style tail breakpoint. Off by default: a human thinking between
+   *  turns pays the write premium and never reads it back. */
+  tailBreakpoint: boolean;
+  rtk: boolean;
+  /** Lossy: stub old tool results. Off by default, always reported when on. */
+  prune: boolean;
+  /** Clamp floor. Reasoning tokens count against max_tokens, so a tiny cap
+   *  produces reasoning-only turns. */
+  maxTokensFloor: number;
+  /** Headroom kept below the context window when clamping. */
+  reserveTokens: number;
+}
+
+export interface ArnessConfig {
+  model: string;
+  provider: string;
+  baseUrl: string;
+  apiKey: string;
+  /** Explicit output cap; the clamp still applies. */
+  maxTokens: number | null;
+  optimizer: OptimizerConfig;
+  /** model-id pattern (substring, `*` wildcard) -> limits. First match wins. */
+  modelLimits: Record<string, ModelLimits>;
+  configDir: string;
+  stateDir: string;
+  cwd: string;
+}
+
+export class ConfigError extends Error {}
+
+const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
+  model: "deepseek/deepseek-v4-flash",
+  provider: "openai",
+  baseUrl: "http://127.0.0.1:20128/v1",
+  apiKey: "placeholder",
+  maxTokens: null,
+  optimizer: {
+    tailBreakpoint: false,
+    rtk: true,
+    prune: false,
+    maxTokensFloor: 1024,
+    reserveTokens: 512,
+  },
+  modelLimits: {
+    "*claude*": { contextWindow: 1_000_000, maxOutputTokens: 64_000 },
+    "*deepseek*": { contextWindow: 1_048_576, maxOutputTokens: 384_000 },
+    "*": { contextWindow: 200_000, maxOutputTokens: 8_192 },
+  },
+};
+
+export interface ConfigDirs {
+  configDir: string;
+  stateDir: string;
+}
+
+export function defaultDirs(
+  env: Record<string, string | undefined> = {},
+): ConfigDirs {
+  const configHome = env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
+  const stateHome = env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+  return {
+    configDir: env.ARNESS_CONFIG_DIR ?? join(configHome, "arness"),
+    stateDir: env.ARNESS_STATE_DIR ?? join(stateHome, "arness"),
+  };
+}
+
+export function configPath(configDir: string): string {
+  return join(configDir, "arness.json");
+}
+
+function isRecord(x: unknown): x is Record<string, unknown> {
+  return typeof x === "object" && x !== null && !Array.isArray(x);
+}
+
+/** Merge a parsed file over defaults. Unknown keys are ignored on purpose:
+ *  an older binary must not choke on a newer config. */
+function mergeFile(
+  base: ArnessConfig,
+  raw: unknown,
+  path: string,
+): ArnessConfig {
+  if (!isRecord(raw))
+    throw new ConfigError(`bad config ${path}: top level must be an object`);
+  const out: ArnessConfig = {
+    ...base,
+    optimizer: { ...base.optimizer },
+    modelLimits: { ...base.modelLimits },
+  };
+  const str = (key: "model" | "provider" | "baseUrl" | "apiKey"): void => {
+    const v = raw[key];
+    if (v === undefined) return;
+    if (typeof v !== "string")
+      throw new ConfigError(`bad config ${path}: "${key}" must be a string`);
+    out[key] = v;
+  };
+  str("model");
+  str("provider");
+  str("baseUrl");
+  str("apiKey");
+  if (raw.maxTokens !== undefined && raw.maxTokens !== null) {
+    if (typeof raw.maxTokens !== "number")
+      throw new ConfigError(`bad config ${path}: "maxTokens" must be a number`);
+    out.maxTokens = raw.maxTokens;
+  }
+  if (raw.optimizer !== undefined) {
+    if (!isRecord(raw.optimizer))
+      throw new ConfigError(
+        `bad config ${path}: "optimizer" must be an object`,
+      );
+    const o = raw.optimizer;
+    if (typeof o.tailBreakpoint === "boolean")
+      out.optimizer.tailBreakpoint = o.tailBreakpoint;
+    if (typeof o.rtk === "boolean") out.optimizer.rtk = o.rtk;
+    if (typeof o.prune === "boolean") out.optimizer.prune = o.prune;
+    if (typeof o.maxTokensFloor === "number")
+      out.optimizer.maxTokensFloor = o.maxTokensFloor;
+    if (typeof o.reserveTokens === "number")
+      out.optimizer.reserveTokens = o.reserveTokens;
+  }
+  if (raw.modelLimits !== undefined) {
+    if (!isRecord(raw.modelLimits))
+      throw new ConfigError(
+        `bad config ${path}: "modelLimits" must be an object`,
+      );
+    for (const [pattern, v] of Object.entries(raw.modelLimits)) {
+      if (
+        !isRecord(v) ||
+        typeof v.contextWindow !== "number" ||
+        typeof v.maxOutputTokens !== "number"
+      ) {
+        throw new ConfigError(
+          `bad config ${path}: modelLimits["${pattern}"] needs numeric contextWindow + maxOutputTokens`,
+        );
+      }
+      out.modelLimits[pattern] = {
+        contextWindow: v.contextWindow,
+        maxOutputTokens: v.maxOutputTokens,
+      };
+    }
+  }
+  return out;
+}
+
+function applyEnv(
+  base: ArnessConfig,
+  env: Record<string, string | undefined>,
+): ArnessConfig {
+  const out: ArnessConfig = { ...base, optimizer: { ...base.optimizer } };
+  if (env.ARNESS_MODEL) out.model = env.ARNESS_MODEL;
+  if (env.ARNESS_PROVIDER) out.provider = env.ARNESS_PROVIDER;
+  if (env.ARNESS_BASE_URL) out.baseUrl = env.ARNESS_BASE_URL;
+  if (env.ARNESS_API_KEY) out.apiKey = env.ARNESS_API_KEY;
+  if (env.ARNESS_MAX_TOKENS) {
+    const n = Number(env.ARNESS_MAX_TOKENS);
+    if (!Number.isFinite(n))
+      throw new ConfigError(`bad env ARNESS_MAX_TOKENS: not a number`);
+    out.maxTokens = n;
+  }
+  if (env.ARNESS_TAIL_BREAKPOINT)
+    out.optimizer.tailBreakpoint = env.ARNESS_TAIL_BREAKPOINT === "1";
+  return out;
+}
+
+export interface LoadConfigOptions {
+  env?: Record<string, string | undefined>;
+  cwd?: string;
+  dirs?: ConfigDirs;
+}
+
+export async function loadConfig(
+  opts: LoadConfigOptions = {},
+): Promise<ArnessConfig> {
+  const env = opts.env ?? process.env;
+  const cwd = opts.cwd ?? process.cwd();
+  const dirs = opts.dirs ?? defaultDirs(env);
+  let cfg: ArnessConfig = {
+    ...DEFAULTS,
+    optimizer: { ...DEFAULTS.optimizer },
+    modelLimits: { ...DEFAULTS.modelLimits },
+    ...dirs,
+    cwd,
+  };
+  const path = configPath(dirs.configDir);
+  let text: string | null = null;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (err) {
+    if ((err as { code?: string }).code !== "ENOENT") {
+      throw new ConfigError(
+        `bad config ${path}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  if (text !== null) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text);
+    } catch (err) {
+      throw new ConfigError(
+        `bad config ${path}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    cfg = mergeFile(cfg, raw, path);
+  }
+  return applyEnv(cfg, env);
+}
+
+/** First matching pattern wins; patterns are checked longest-first so a specific
+ *  override beats a broad fallback regardless of key order. */
+export function resolveLimits(
+  model: string,
+  table: Record<string, ModelLimits>,
+): ModelLimits {
+  const patterns = Object.keys(table).sort((a, b) => b.length - a.length);
+  for (const p of patterns) {
+    const limits = table[p];
+    if (!limits) continue;
+    if (p === "*") continue;
+    const needle = p.replace(/\*/g, "").toLowerCase();
+    if (needle === "" ? true : model.toLowerCase().includes(needle))
+      return limits;
+  }
+  const fallback = table["*"];
+  if (!fallback) throw new ConfigError('modelLimits has no "*" fallback entry');
+  return fallback;
+}

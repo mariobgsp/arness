@@ -1,0 +1,311 @@
+/**
+ * arness entry point: parse argv, wire core, run.
+ *
+ * Wiring lives here on purpose — `core/` owns behaviour, this file owns the
+ * decisions about which implementation goes where.
+ */
+
+import { parseArgs } from "node:util";
+
+import { loadConfig, resolveLimits, type ArnessConfig } from "./core/config.ts";
+import { runTurn, optimizeOptions } from "./core/loop.ts";
+import { createCoalescer } from "./core/render.ts";
+import { openSession, sessionDir } from "./core/session.ts";
+import { formatCount, formatTotals, formatTurnLine } from "./core/tokens.ts";
+import { buildRequest, humanBytes } from "./optimizer/index.ts";
+import {
+  formatInline,
+  formatSavings,
+  ledgerPath,
+  readLedger,
+  summarize,
+  type LedgerRow,
+} from "./optimizer/report.ts";
+import { createOpenAIProvider } from "./providers/openai.ts";
+import { bashTool } from "./tools/bash.ts";
+import { editTool, readTool, writeTool } from "./tools/fs.ts";
+import { ToolRegistry } from "./tools/registry.ts";
+import { findTool, grepTool, lsTool } from "./tools/search.ts";
+
+const VERSION = "0.0.0";
+
+/**
+ * Deterministic by construction: no timestamp, no date, no session counter.
+ * A per-turn timestamp here would invalidate the prompt prefix every request.
+ * Wave 2 replaces this with `core/system-prompt.ts` (prose + AGENTS.md + skills).
+ */
+const DEFAULT_SYSTEM_PROMPT = `You are arness, a local coding harness running on the user's machine.
+Use the tools to inspect the filesystem and run commands instead of guessing.
+Answer in the user's language, keep it short, and do not narrate tool use.`;
+
+export const USAGE = `arness — a local AI coding harness
+
+usage: arness [options] [prompt]
+
+options:
+  -p, --print <text>    run one turn and print the answer, then exit
+      --dry-run         print the optimizer report and send no request
+      --model <id>      model id (default: config)
+      --base-url <url>  provider base URL (default: config)
+      --print-config    print resolved config as JSON and exit
+      --savings         print optimizer totals from the ledger and exit
+  -h, --help            show this help
+  -v, --version         print version
+`;
+
+export interface Cli {
+  print?: string;
+  dryRun: boolean;
+  model?: string;
+  baseUrl?: string;
+  printConfig: boolean;
+  savings: boolean;
+  help: boolean;
+  version: boolean;
+  positionals: string[];
+}
+
+export function parseCli(argv: string[]): Cli {
+  const parsed = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    strict: true,
+    options: {
+      print: { type: "string", short: "p" },
+      "dry-run": { type: "boolean" },
+      model: { type: "string" },
+      "base-url": { type: "string" },
+      "print-config": { type: "boolean" },
+      savings: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+      version: { type: "boolean", short: "v" },
+    },
+  });
+  const v = parsed.values;
+  return {
+    ...(typeof v.print === "string" ? { print: v.print } : {}),
+    dryRun: v["dry-run"] === true,
+    ...(typeof v.model === "string" ? { model: v.model } : {}),
+    ...(typeof v["base-url"] === "string" ? { baseUrl: v["base-url"] } : {}),
+    printConfig: v["print-config"] === true,
+    savings: v.savings === true,
+    help: v.help === true,
+    version: v.version === true,
+    positionals: parsed.positionals,
+  };
+}
+
+export function buildRegistry(): ToolRegistry {
+  const registry = new ToolRegistry();
+  for (const tool of [
+    readTool(),
+    writeTool(),
+    editTool(),
+    grepTool(),
+    findTool(),
+    lsTool(),
+    bashTool(),
+  ]) {
+    registry.register(tool);
+  }
+  return registry;
+}
+
+export async function main(argv: string[]): Promise<number> {
+  let cli: Cli;
+  try {
+    cli = parseCli(argv);
+  } catch (err) {
+    console.error(
+      `arness: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    console.error("arness: try `arness --help`");
+    return 2;
+  }
+  if (cli.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  if (cli.version) {
+    console.log(VERSION);
+    return 0;
+  }
+
+  let cfg: ArnessConfig;
+  try {
+    cfg = await loadConfig();
+  } catch (err) {
+    console.error(
+      `arness: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return 1;
+  }
+  if (cli.model) cfg.model = cli.model;
+  if (cli.baseUrl) cfg.baseUrl = cli.baseUrl;
+
+  if (cli.printConfig) {
+    console.log(JSON.stringify(cfg, null, 2));
+    return 0;
+  }
+
+  const prompt = cli.print ?? cli.positionals.join(" ").trim();
+  if (prompt === "" && !cli.dryRun) {
+    if (cli.savings) return printSavings(cfg);
+    console.error(USAGE.trimEnd());
+    console.error(
+      "arness: interactive TUI is the next wave; pass -p <prompt> for print mode",
+    );
+    return 2;
+  }
+
+  return runPrint(cfg, cli, prompt);
+}
+
+async function printSavings(cfg: ArnessConfig): Promise<number> {
+  const rows = await readLedger(ledgerPath(cfg.stateDir));
+  console.log(formatSavings(summarize(rows)));
+  return 0;
+}
+
+async function runPrint(
+  cfg: ArnessConfig,
+  cli: Cli,
+  prompt: string,
+): Promise<number> {
+  const limits = resolveLimits(cfg.model, cfg.modelLimits);
+  const session = await openSession({
+    dir: sessionDir(cfg.stateDir, cfg.cwd),
+    cwd: cfg.cwd,
+  });
+  const registry = buildRegistry();
+  const tools = registry
+    .specs()
+    .map((t) => t.name)
+    .join(", ");
+
+  if (cli.dryRun) {
+    await session.appendEvent("user_message", { text: prompt });
+    const { request, report } = buildRequest(
+      session,
+      session.currentBranchId,
+      optimizeOptions(cfg, {
+        systemPrompt: DEFAULT_SYSTEM_PROMPT,
+        tools: registry.specs(),
+      }),
+    );
+    console.log(`arness --dry-run: no request sent (${session.path})`);
+    console.log(
+      `model        ${report.model} (ctx ${limits.contextWindow}, max out ${limits.maxOutputTokens})`,
+    );
+    console.log(`messages     ${report.messages}`);
+    console.log(`est input    ${report.estInput} tokens (~, chars/4)`);
+    console.log(
+      `max_tokens   ${report.maxTokens}${report.clamped ? " (clamped)" : ""}`,
+    );
+    console.log(
+      `breakpoints  [${report.cacheBreakpoints.join(", ")}] start-relative`,
+    );
+    console.log(`prefix hash  ${report.stablePrefixHash}`);
+    console.log(`body hash    ${report.bodyHash}`);
+    console.log("stages");
+    for (const stage of report.stages) {
+      const delta =
+        stage.name === "clamp"
+          ? `${stage.bytesBefore} -> ${stage.bytesAfter}`
+          : `${humanBytes(stage.bytesBefore)} -> ${humanBytes(stage.bytesAfter)}`;
+      console.log(
+        `  ${stage.name.padEnd(12)} ${delta}  changed=${String(stage.changed)}${stage.note ? `  ${stage.note}` : ""}`,
+      );
+    }
+    console.log(
+      `rtk bytes    ${humanBytes(report.rtk.bytesBefore)} -> ${humanBytes(report.rtk.bytesAfter)} (changed ${report.rtk.changed}, fail-open ${report.rtk.failOpen})`,
+    );
+    console.log(`tools        ${tools}`);
+    console.log(
+      `request      ${request.messages.length} messages, stream=${String(request.stream)}`,
+    );
+    return 0;
+  }
+
+  const controller = new AbortController();
+  const onSigint = (): void => controller.abort();
+  process.on("SIGINT", onSigint);
+
+  // stdout: answer text, coalesced to <=1 write / 16ms.
+  const out = createCoalescer((text) => process.stdout.write(text), {
+    minIntervalMs: 16,
+  });
+  // stderr: status line, <=1 update / 100ms, and only on a real terminal.
+  const status = createCoalescer(
+    (text) => {
+      if (process.stderr.isTTY) process.stderr.write(`\r\x1b[2K${text}`);
+    },
+    { minIntervalMs: 100 },
+  );
+  let streamed = 0;
+  // text printed in an earlier step is separated from the next step's answer
+  let pendingSeparator = false;
+  const startedAt = Date.now();
+  // captured from the loop's own events: the printer never re-reads the ledger
+  let lastRow: LedgerRow | null = null;
+
+  const result = await runTurn(
+    {
+      provider: createOpenAIProvider({
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+      }),
+      session,
+      registry,
+      config: cfg,
+      cwd: cfg.cwd,
+      ledgerPath: ledgerPath(cfg.stateDir),
+      systemPrompt: DEFAULT_SYSTEM_PROMPT,
+      signal: controller.signal,
+      emit: (event) => {
+        switch (event.type) {
+          case "text_delta":
+            if (pendingSeparator) {
+              out.push("\n");
+              pendingSeparator = false;
+            }
+            out.push(event.delta.text);
+            streamed += event.delta.size;
+            break;
+          case "tool_call":
+            pendingSeparator = streamed > 0;
+            break;
+          case "reasoning_delta":
+            status.push(
+              `reasoning ${formatCount(streamed)} chars · ${((Date.now() - startedAt) / 1000).toFixed(1)}s`,
+            );
+            break;
+          case "usage":
+            lastRow = event.ledger;
+            break;
+          default:
+            break;
+        }
+      },
+    },
+    prompt,
+  );
+
+  out.stop();
+  status.stop();
+  process.off("SIGINT", onSigint);
+  if (process.stderr.isTTY && result.usage.estimated === false)
+    process.stderr.write("\r\x1b[2K");
+
+  if (lastRow) console.error(`arness: ${formatInline(lastRow)}`);
+  console.error(`arness: ${formatTurnLine(result.usage)}`);
+  console.error(`arness: ${formatTotals(result.totals)}`);
+  console.error(`arness: session ${session.path}`);
+  if (result.aborted) {
+    console.error("arness: aborted (partial turn kept in the log)");
+    return 130;
+  }
+  return 0;
+}
+
+process.exitCode = await main(process.argv.slice(2));
