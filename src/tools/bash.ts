@@ -68,6 +68,11 @@ async function runBash(
       : ctx.cwd;
   const startedAt = Date.now();
 
+  // An already-aborted signal fires no `abort` event, so the listener below would
+  // never run and the command would execute anyway. Check before spawning.
+  if (ctx.signal?.aborted)
+    return { ok: false, output: "bash aborted before start" };
+
   // `detached` makes the child a process-group leader. A backgrounded grandchild
   // inherits the stdout/stderr pipes, so `close` never fires while it lives, and
   // killing only the direct pid leaves it running. Signals go to the group.
@@ -112,13 +117,9 @@ async function runBash(
       // already gone
     }
   };
-  // Escalation is deliberately not cleared when the direct child exits: that is
-  // exactly the case where a grandchild ignored SIGTERM and still holds the
-  // group. ponytail: 1 s of pid-reuse risk, per-group signals if it ever bites.
   const timer = setTimeout(() => {
     timedOut = true;
     killGroup("SIGTERM");
-    setTimeout(() => killGroup("SIGKILL"), 1000);
   }, timeoutMs);
   const onAbort = (): void => killGroup("SIGKILL");
   ctx.signal?.addEventListener("abort", onAbort);
@@ -153,6 +154,10 @@ async function runBash(
 
   clearTimeout(timer);
   ctx.signal?.removeEventListener("abort", onAbort);
+  // Clean the group up HERE rather than leaving a detached timer to SIGKILL it a
+  // second later: a process group can be reaped and its id reused in that window,
+  // so a stale group signal would land on an innocent process group.
+  if (timedOut || ctx.signal?.aborted) killGroup("SIGKILL");
   detachStdio(child);
 
   const durationMs = Date.now() - startedAt;

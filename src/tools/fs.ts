@@ -2,7 +2,7 @@
 
 import { randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -30,6 +30,9 @@ async function writeAtomic(path: string, content: string): Promise<void> {
   const tmp = `${path}.arness-tmp-${randomBytes(4).toString("hex")}`;
   try {
     await writeFile(tmp, content, mode === null ? {} : { mode });
+    // `mode` at write time is masked by umask, so a 664 file would silently
+    // become 644 on every edit. chmod after the write applies it as given.
+    if (mode !== null) await chmod(tmp, mode);
     await rename(tmp, path);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => {});
@@ -45,14 +48,24 @@ async function readLineWindow(
 ): Promise<{ lines: string[]; total: number | null }> {
   const lines: string[] = [];
   let seen = 0;
+  let bytes = 0;
   const stream = createReadStream(path, { encoding: "utf8" });
   const rl = createInterface({ input: stream, crlfDelay: Infinity });
   try {
     for await (const line of rl) {
       seen += 1;
       if (seen < offset) continue;
-      lines.push(line);
-      if (lines.length >= limit) return { lines, total: null }; // no full scan
+      // The window is bounded in BYTES as well as lines: a limit of 2000 lines
+      // bounds nothing when the file is one 24 MB line. (readline must still
+      // materialize that line once — inherent to line splitting — but the
+      // returned window stays inside the cap.)
+      const size = Buffer.byteLength(line) + 1;
+      if (bytes + size > MAX_READ_BYTES && lines.length > 0)
+        return { lines, total: null };
+      bytes += size;
+      lines.push(size > MAX_READ_BYTES ? line.slice(0, MAX_READ_BYTES) : line);
+      if (lines.length >= limit || bytes >= MAX_READ_BYTES)
+        return { lines, total: null }; // no full scan
     }
   } finally {
     rl.close();

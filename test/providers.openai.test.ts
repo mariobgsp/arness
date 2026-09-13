@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   chunksOf,
   createOpenAIProvider,
+  MAX_SSE_BUFFER,
   parseSSE,
   parseUsage,
   readChunks,
@@ -327,10 +328,46 @@ test("EOF with no [DONE] and no finish_reason is a truncated stream", async () =
 
 test("an SSE frame that never ends fails loudly instead of buffering forever", async () => {
   async function* flood(): AsyncGenerator<string> {
-    for (let i = 0; i < 8; i += 1)
+    // Comfortably past the cap, still with no blank-line boundary anywhere.
+    const frames = Math.ceil(MAX_SSE_BUFFER / 200_000) + 2;
+    for (let i = 0; i < frames; i += 1)
       yield `data: {"choices":[{"delta":{"content":"${"y".repeat(200_000)}"`;
   }
   await assert.rejects(() => parseSSE(flood()), /SSE frame exceeded/);
+});
+
+test("a large burst of COMPLETE frames parses whatever the chunk size", async () => {
+  // Regression: the cap used to be checked on the raw buffer before complete
+  // frames were drained, so 1.17 MB of valid frames threw in one chunk and
+  // parsed in 64 KB chunks. A turn must not depend on TCP read sizes.
+  const count = 25_000;
+  const body =
+    Array.from(
+      { length: count },
+      () => 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n',
+    ).join("") + "data: [DONE]\n\n";
+  assert.ok(body.length > 1024 * 1024, "the burst must exceed the old 1 MB cap");
+
+  for (const size of [body.length, 64 * 1024]) {
+    const source = (async function* () {
+      for (let i = 0; i < body.length; i += size) yield body.slice(i, i + size);
+    })();
+    const result = await parseSSE(source);
+    assert.equal(result.terminated, true, `chunk size ${size}`);
+    assert.equal(result.content.length, count, `chunk size ${size}`);
+  }
+});
+
+test("a [DONE] in an unterminated tail still ends the stream", async () => {
+  // Regression: the tail frame's return value was dropped, so a wire that omits
+  // the trailing blank line reported terminated:false and failed the turn.
+  const source = (async function* () {
+    yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n';
+    yield "data: [DONE]"; // no trailing blank line
+  })();
+  const result = await parseSSE(source);
+  assert.equal(result.terminated, true);
+  assert.equal(result.content, "hi");
 });
 
 test("an abandoned body is cancelled, not left un-drained", async () => {

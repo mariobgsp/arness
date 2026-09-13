@@ -7,7 +7,7 @@
  * chain up to the fork point.
  */
 
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, stat, truncate } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -248,12 +248,15 @@ class SessionStore implements Session {
     // One complete line, trailing newline included. Combined with the torn-tail
     // repair at open, a resolved append is always a readable line.
     const line = `${JSON.stringify(event)}\n`;
-    this.#queue = this.#queue.then(
-      () => appendFile(this.path, line, { mode: 0o600 }),
-      // A rejected queue must not poison the log for the rest of the process:
-      // the next append still runs (an ENOSPC/EACCES is reported to its caller).
-      () => appendFile(this.path, line, { mode: 0o600 }),
-    );
+    const write = async (): Promise<void> => {
+      // Opening repairs a torn tail, but a LIVE session can still be torn by
+      // another writer (or a partial write from another process). This O(1) tail
+      // check is what makes "a resolved append is a readable line" actually true
+      // rather than true-only-at-open.
+      await ensureTerminated(this.path);
+      await appendFile(this.path, line, { mode: 0o600 });
+    };
+    this.#queue = this.#queue.then(write, write);
     await this.#queue;
     state.events.push(event);
     if (kind === "fork") {
@@ -323,12 +326,21 @@ export async function openSession(opts: OpenSessionOptions): Promise<Session> {
 }
 
 /**
- * A crash mid-append leaves a partial line with no trailing newline. It does not
- * parse, so the next append would fuse onto it: one invalid line, two events
- * silently lost, and an acknowledged write that can never be read back.
+ * A crash mid-append leaves a partial line with no trailing newline. Left alone,
+ * the next append fuses onto it: one invalid line, two events silently lost, and
+ * an acknowledged write that can never be read back.
  *
- * Move the torn bytes to a `.bak` sidecar and truncate back to the last newline,
- * before any append. Salvage lives in the sidecar; the log stays pure JSONL.
+ * Two cases, and they must not be confused:
+ *
+ *  - The tail is a COMPLETE event that merely lacks its newline (a crash one byte
+ *    short). It is kept. Discarding it would silently drop a committed event,
+ *    which is a worse outcome than the fusion this function exists to prevent.
+ *  - The tail is genuinely torn JSON. Those bytes are appended to a `.bak`
+ *    sidecar and the log is truncated back to the last newline.
+ *
+ * The truncation uses `truncate`, not a whole-file rewrite: a rewrite is O_TRUNC
+ * plus a copy, so a kill during it tears the file in the MIDDLE and loses many
+ * events instead of one.
  */
 async function repairTornTail(path: string): Promise<void> {
   let text: string;
@@ -338,7 +350,42 @@ async function repairTornTail(path: string): Promise<void> {
     return; // absent or unreadable: `readEvents` reports it
   }
   if (text === "" || text.endsWith("\n")) return;
+
   const cut = text.lastIndexOf("\n") + 1;
-  await writeFile(`${path}.bak`, text.slice(cut), { mode: 0o600 });
-  await writeFile(path, text.slice(0, cut), { mode: 0o600 });
+  const tail = text.slice(cut);
+
+  if (isCompleteEventLine(tail)) {
+    await appendFile(path, "\n", { mode: 0o600 });
+    return;
+  }
+
+  // Appended, never overwritten: a second tear must not erase the first salvage.
+  await appendFile(`${path}.bak`, `${tail}\n`, { mode: 0o600 });
+  await truncate(path, Buffer.byteLength(text.slice(0, cut)));
+}
+
+/** O(1) tail check: is the last byte a newline? If not, repair before appending. */
+async function ensureTerminated(path: string): Promise<void> {
+  const size = await stat(path)
+    .then((s) => s.size)
+    .catch(() => 0); // absent: the append will create it
+  if (size === 0) return;
+  const handle = await open(path, "r");
+  try {
+    const last = Buffer.alloc(1);
+    await handle.read(last, 0, 1, size - 1);
+    if (last[0] !== 0x0a) await repairTornTail(path);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** A newline-less tail can still be a whole, valid event — a crash one byte short. */
+function isCompleteEventLine(line: string): boolean {
+  try {
+    const value = JSON.parse(line) as { id?: unknown; kind?: unknown };
+    return typeof value?.id === "string" && typeof value?.kind === "string";
+  } catch {
+    return false;
+  }
 }

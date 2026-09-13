@@ -299,6 +299,68 @@ test("a failing tool is a tool_result, not an exception, and the turn still fini
   assert.match(String(toolResult?.data.output), /probe failed: kaboom/);
 });
 
+test("an abort mid-batch leaves every declared call with exactly one result", async () => {
+  // The append-only log can never satisfy a dangling `tool_call`, so a turn that
+  // dies between calls must stub the calls it never ran. Without this the branch
+  // is rejected by the provider forever.
+  const controller = new AbortController();
+  const calls: WireToolCall[] = [1, 2, 3].map((n) => ({
+    id: `call_${n}`,
+    name: "probe",
+    args: `{"n":${n}}`,
+  }));
+  const aborting: Tool = {
+    name: "probe",
+    description: "aborts the turn the first time it runs",
+    source: "core",
+    parameters: {
+      type: "object",
+      properties: { n: { type: "number" } },
+      required: ["n"],
+      additionalProperties: false,
+    },
+    run: async () => {
+      controller.abort();
+      return { ok: true, output: "ran" };
+    },
+  };
+
+  const h = await harness([{ toolCalls: calls }], aborting);
+  const turn = await runTurn(
+    { ...h.deps, signal: controller.signal },
+    "abort mid batch",
+  );
+
+  const results = h.session
+    .eventsOf()
+    .filter((e) => e.kind === "tool_result")
+    .map((e) => String(e.data.callId));
+  assert.deepEqual(
+    [...results].sort(),
+    ["call_1", "call_2", "call_3"],
+    "every declared call has exactly one result",
+  );
+  const stubbed = h.session
+    .eventsOf()
+    .filter((e) => e.kind === "tool_result" && e.data.ok === false);
+  assert.equal(stubbed.length, 2, "the two unrun calls are stubbed");
+  assert.equal(turn.aborted, true);
+});
+
+test("a stream with no terminator fails the turn and stubs its calls", async () => {
+  // A torn stream must not be mistaken for a finished turn, and the partial
+  // tool call must not be left dangling.
+  const h = await harness([
+    { toolCalls: [TOOL_CALL], terminated: false, stopReason: "" },
+  ]);
+  const turn = await runTurn(h.deps, "torn stream");
+
+  assert.ok(turn.error, "the turn reports an error rather than completing");
+  const result = h.session.eventsOf().find((e) => e.kind === "tool_result");
+  assert.equal(result?.data.ok, false);
+  assert.match(String(result?.data.output), /without a terminator/);
+});
+
 test("an aborted turn appends an event and does not throw", async () => {
   const controller = new AbortController();
   controller.abort();

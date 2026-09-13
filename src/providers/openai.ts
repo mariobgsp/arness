@@ -60,7 +60,15 @@ export interface ParseOptions {
   now?: () => number;
 }
 
-export const MAX_SSE_BUFFER = 1024 * 1024;
+/**
+ * Cap on a frame that has not yet seen its blank-line boundary. Deliberately
+ * generous: a whole completion can legitimately arrive as ONE frame (the local
+ * gateway buffers and flushes in bursts, and `max_tokens` can be 384k), so this
+ * exists to catch a MISSING boundary, not a large frame. It is also checked only
+ * on the residual after complete frames are drained — checked on the raw buffer,
+ * the same bytes would parse or throw depending on TCP read sizes.
+ */
+export const MAX_SSE_BUFFER = 8 * 1024 * 1024;
 
 /** Split a byte/text stream into SSE frames. Pure: no network, no clock except `now`. */
 export async function parseSSE(
@@ -124,10 +132,6 @@ export async function parseSSE(
     }
     buf +=
       typeof raw === "string" ? raw : decoder.decode(raw, { stream: true });
-    if (buf.length > MAX_SSE_BUFFER)
-      throw new ProviderError(
-        `SSE frame exceeded ${MAX_SSE_BUFFER} bytes without a blank-line boundary`,
-      );
     for (;;) {
       const end = nextFrameEnd(buf);
       if (!end) break;
@@ -140,8 +144,17 @@ export async function parseSSE(
       }
     }
     if (done) break;
+    // Checked AFTER draining, so only a residual with no boundary can trip it.
+    if (buf.length > MAX_SSE_BUFFER)
+      throw new ProviderError(
+        `SSE frame exceeded ${MAX_SSE_BUFFER} bytes without a blank-line boundary`,
+      );
   }
-  if (!done && buf.trim() !== "" && !result.aborted) handleFrame(buf);
+  if (!done && buf.trim() !== "" && !result.aborted) {
+    // A `[DONE]` can arrive in an unterminated tail (no trailing blank line);
+    // dropping this return value silently turns a finished stream into a failure.
+    if (handleFrame(buf)) result.terminated = true;
+  }
 
   result.toolCalls = [...byIndex.entries()]
     .sort((a, b) => a[0] - b[0])

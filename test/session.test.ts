@@ -130,6 +130,74 @@ test("a malformed line is skipped, not fatal", async () => {
   assert.equal(reopened.events.length, 5);
 });
 
+test("a complete event missing only its newline is kept, not discarded", async () => {
+  // Regression: the torn-tail repair treated any newline-less tail as garbage,
+  // so a crash one byte short of the newline silently dropped a committed event.
+  const { session, events } = await fiveEvents();
+  const complete = JSON.stringify({
+    id: "03a4cafe1234",
+    sessionId: session.id,
+    branchId: ROOT_BRANCH,
+    ts: "2026-01-01T00:00:00.000Z",
+    seq: 6,
+    kind: "note",
+    data: { text: "committed, newline lost" },
+  });
+  await appendFile(session.path, complete); // no trailing newline
+
+  const reopened = await openSession({ path: session.path, cwd: "/work" });
+  assert.equal(
+    reopened.events.length,
+    6,
+    "a complete newline-less event is an event, not a tear",
+  );
+  assert.equal(reopened.events.at(-1)?.data.text, "committed, newline lost");
+  assert.deepEqual(
+    reopened.events.slice(0, 5).map((e) => e.id),
+    events.map((e) => e.id),
+  );
+
+  // and the file is left in a state where the next append cannot fuse onto it
+  const appended = await reopened.appendEvent("user_message", { text: "after" });
+  assert.equal(appended.seq, 7);
+  const lines = (await readFile(session.path, "utf8")).trim().split("\n");
+  assert.equal(lines.length, 7);
+  for (const line of lines) JSON.parse(line);
+});
+
+test("a tear on a LIVE session cannot fuse the next append", async () => {
+  // Opening repairs a torn tail, but a tear can appear afterwards (another
+  // writer, another process). The append path must not fuse onto it.
+  const { session } = await fiveEvents();
+  await appendFile(session.path, '{"id":"beef0001","seq":9,"kind":"no');
+
+  const appended = await session.appendEvent("user_message", {
+    text: "after live tear",
+  });
+  assert.equal(typeof appended.seq, "number");
+
+  const lines = (await readFile(session.path, "utf8")).trim().split("\n");
+  for (const line of lines) JSON.parse(line); // every line is valid JSON
+  const last = JSON.parse(lines.at(-1) ?? "{}") as {
+    kind?: string;
+    data?: { text?: string };
+  };
+  assert.equal(last.kind, "user_message", "the append is the last readable line");
+  assert.equal(last.data?.text, "after live tear");
+});
+
+test("a second tear does not erase the first salvage", async () => {
+  const { session } = await fiveEvents();
+  await appendFile(session.path, '{"id":"aaaa0001","seq":6,"kind":"no');
+  await openSession({ path: session.path, cwd: "/work" });
+  await appendFile(session.path, '{"id":"aaaa0002","seq":7,"kind":"no');
+  await openSession({ path: session.path, cwd: "/work" });
+
+  const bak = await readFile(`${session.path}.bak`, "utf8");
+  assert.equal(bak.includes("aaaa0001"), true, "the first tear survives");
+  assert.equal(bak.includes("aaaa0002"), true, "and so does the second");
+});
+
 test("a torn final line moves to a .bak before the next append", async () => {
   const { session, events } = await fiveEvents();
   // a crash mid-append: a partial line with no trailing newline
@@ -159,7 +227,8 @@ test("a torn final line moves to a .bak before the next append", async () => {
   );
 
   // the torn bytes are recoverable, and they are not in the log
-  assert.equal(await readFile(`${session.path}.bak`, "utf8"), torn);
+  const bak = await readFile(`${session.path}.bak`, "utf8");
+  assert.equal(bak.includes(torn), true, "the torn bytes are salvaged");
   assert.equal(raw.includes("03a4deadbeef"), false);
 });
 

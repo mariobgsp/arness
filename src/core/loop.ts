@@ -222,46 +222,43 @@ export async function runTurn(
           args: call.args,
         });
 
-      const outcomes: Array<{
-        call: WireToolCall;
-        ok: boolean;
-        output: string;
-      }> = [];
-      for (const call of calls) {
-        if (deps.signal?.aborted || truncated) break;
-        emit({ type: "tool_call", call });
-        const outcome = await deps.registry.run(call.name, call.args, toolCtx);
-        emit({
-          type: "tool_result",
-          name: call.name,
-          ok: outcome.ok,
-          output: outcome.output,
-        });
-        outcomes.push({ call, ok: outcome.ok, output: outcome.output });
-      }
-      for (const outcome of outcomes) {
-        await deps.session.appendEvent("tool_result", {
-          callId: outcome.call.id,
-          name: outcome.call.name,
-          ok: outcome.ok,
-          output: outcome.output,
-        });
-      }
-      // Every declared call gets exactly one result. An abort (or a truncated
-      // stream) between calls would otherwise leave a dangling `tool_call` id in
-      // an append-only log, and no later request on that branch could ever be
-      // accepted: an unresumable branch from a log that cannot be rewritten.
-      const ran = new Set(outcomes.map((o) => o.call));
-      for (const call of calls) {
-        if (ran.has(call)) continue;
-        await deps.session.appendEvent("tool_result", {
-          callId: call.id,
-          name: call.name,
-          ok: false,
-          output: truncated
-            ? "not executed: stream ended without a terminator"
-            : "not executed: turn aborted",
-        });
+      // Every declared call gets exactly one result, even if this block throws.
+      // A dangling `tool_call` id cannot be satisfied by any later request on an
+      // append-only branch, so the branch would be unusable forever — hence the
+      // `finally`: a throwing `emit` subscriber or a failed append must not be
+      // able to leave one behind.
+      const ran = new Set<WireToolCall>();
+      try {
+        for (const call of calls) {
+          if (deps.signal?.aborted || truncated) break;
+          emit({ type: "tool_call", call });
+          const outcome = await deps.registry.run(call.name, call.args, toolCtx);
+          emit({
+            type: "tool_result",
+            name: call.name,
+            ok: outcome.ok,
+            output: outcome.output,
+          });
+          await deps.session.appendEvent("tool_result", {
+            callId: call.id,
+            name: call.name,
+            ok: outcome.ok,
+            output: outcome.output,
+          });
+          ran.add(call);
+        }
+      } finally {
+        for (const call of calls) {
+          if (ran.has(call)) continue;
+          await deps.session.appendEvent("tool_result", {
+            callId: call.id,
+            name: call.name,
+            ok: false,
+            output: truncated
+              ? "not executed: stream ended without a terminator"
+              : "not executed: turn aborted",
+          });
+        }
       }
 
       // usage lands last in the step: the event order the log promises is
