@@ -34,6 +34,7 @@ export interface OptimizerConfig {
 export interface ArnessConfig {
   search: SearchConfig;
   agents: AgentsConfig;
+  skills: SkillsConfig;
   mcp: McpConfig;
   lsp: LspConfig;
   model: string;
@@ -83,6 +84,12 @@ export interface AgentsConfig {
   rolesDir: string;
 }
 
+export interface SkillsConfig {
+  skillsDir: string;
+  maxEntries: number;
+  maxIndexChars: number;
+}
+
 export interface McpServerConfig {
   command: string;
   args: string[];
@@ -128,6 +135,11 @@ const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
     maxOutputChars: 8000,
     maxChildTokens: 4000,
     rolesDir: "~/.config/arness/roles",
+  },
+  skills: {
+    skillsDir: "~/.config/arness/skills",
+    maxEntries: 40,
+    maxIndexChars: 4000,
   },
   mcp: { servers: {} },
   lsp: { servers: {}, defaultIdleMs: null },
@@ -189,6 +201,7 @@ function mergeFile(
     ...base,
     search: { ...base.search },
     agents: { ...base.agents },
+    skills: { ...base.skills },
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
@@ -449,6 +462,29 @@ function mergeFile(
       out.agents.rolesDir = a.rolesDir;
     }
   }
+  if (raw.skills !== undefined) {
+    if (!isRecord(raw.skills))
+      throw new ConfigError(`bad config ${path}: "skills" must be an object`);
+    const s = raw.skills;
+    if (s.skillsDir !== undefined) {
+      if (typeof s.skillsDir !== "string")
+        throw new ConfigError(
+          `bad config ${path}: "skills.skillsDir" must be a string`,
+        );
+      out.skills.skillsDir = s.skillsDir;
+    }
+    const skillsInt = (key: "maxEntries" | "maxIndexChars"): void => {
+      const v = s[key];
+      if (v === undefined) return;
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0)
+        throw new ConfigError(
+          `bad config ${path}: "skills.${key}" must be a positive finite number`,
+        );
+      out.skills[key] = v;
+    };
+    skillsInt("maxEntries");
+    skillsInt("maxIndexChars");
+  }
   if (raw.theme !== undefined) {
     if (!isRecord(raw.theme))
       throw new ConfigError(`bad config ${path}: "theme" must be an object`);
@@ -472,6 +508,7 @@ function applyEnv(
     ...base,
     search: { ...base.search },
     agents: { ...base.agents },
+    skills: { ...base.skills },
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
@@ -493,6 +530,21 @@ function applyEnv(
   }
   if (env.ARNESS_TAIL_BREAKPOINT)
     out.optimizer.tailBreakpoint = env.ARNESS_TAIL_BREAKPOINT === "1";
+  if (env.ARNESS_SKILLS_DIR) out.skills.skillsDir = env.ARNESS_SKILLS_DIR;
+  if (env.ARNESS_SKILLS_MAX_ENTRIES) {
+    const n = Number(env.ARNESS_SKILLS_MAX_ENTRIES);
+    if (!Number.isFinite(n))
+      throw new ConfigError(`bad env ARNESS_SKILLS_MAX_ENTRIES: not a number`);
+    out.skills.maxEntries = n;
+  }
+  if (env.ARNESS_SKILLS_MAX_INDEX_CHARS) {
+    const n = Number(env.ARNESS_SKILLS_MAX_INDEX_CHARS);
+    if (!Number.isFinite(n))
+      throw new ConfigError(
+        `bad env ARNESS_SKILLS_MAX_INDEX_CHARS: not a number`,
+      );
+    out.skills.maxIndexChars = n;
+  }
   return out;
 }
 
