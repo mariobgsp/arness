@@ -7,7 +7,14 @@
  * chain up to the fork point.
  */
 
-import { appendFile, mkdir, open, readFile, stat, truncate } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  open,
+  readFile,
+  stat,
+  truncate,
+} from "node:fs/promises";
 import { join } from "node:path";
 
 import {

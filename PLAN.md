@@ -231,12 +231,21 @@ Read path, in order at startup:
 
 1. `~/.local/state/omarchy/current/theme/arness.json` (omarchy-rendered; preferred)
 2. `~/.local/state/omarchy/current/theme/colors.toml` — direct keys + fallback chain
-   (`key = toml[key] ?? toml[fallback] ?? builtin`). No `mix` in this path: `border` degrades
-   to `muted`.
-3. Builtin dark constants (headless/tests).
+   (`key = toml[key] ?? toml[fallback] ?? builtin[variant]`). No `mix` in this path:
+   `border` degrades to `muted`.
+3. Builtin palettes — **two variants, `dark` (the default) and `light`** (headless/tests).
 
-`loadTheme()` returns `{theme, source}`, so `--print-theme` can show provenance
-(`staged | colors.toml | builtin`). Honor `NO_COLOR`.
+Variant selection, `theme.mode`, default `auto`:
+
+- `auto` — follow omarchy when a staged theme exists. Tokens omarchy does not supply fall
+  back to the builtin variant **matching omarchy's own `mode` field**, so a light omarchy
+  theme is never patched up with dark constants. With no omarchy theme at all, the fallback
+  is builtin **dark**.
+- `dark` / `light` — force that builtin palette; omarchy is ignored.
+
+`loadTheme()` returns `{theme, source, variant}`, so `--print-theme` shows provenance
+(`staged | colors.toml | builtin`, plus `dark | light`). `--theme dark|light|auto` overrides
+the config key for a single run. Honor `NO_COLOR`.
 
 Install: `arness theme install` copies `assets/omarchy/arness.json.tpl` to
 `~/.config/omarchy/themed/arness.json.tpl` (mkdir -p, refuse to overwrite without `--force`)
@@ -257,6 +266,16 @@ Template:
 Golden test: `omarchy-theme-color --all` is the reference. Assert the 11 non-mix tokens match
 it; assert `border` matches the mix within +/-1 per channel; assert no crash on the three
 themes lacking `orange`/`brown` (`catppuccin`, `flexoki-light`, `white`).
+
+Variant tests, which are the point of having two palettes:
+
+- `dark` and `light` builtins both exist, are complete (all 12 tokens), and differ.
+- `--theme light` yields the light palette; `--theme dark` yields dark; the default with no
+  omarchy theme present is **dark**.
+- A staged theme whose `mode` is `light` with one token missing resolves that token from the
+  **light** builtin, not dark. This is the case that a single dark fallback would ruin.
+- `--print-theme` reports `source` and `variant` so a surprise palette is diagnosable in one
+  line rather than by inspecting the terminal.
 
 ## Build sequence (steps 0-8 are this wave)
 

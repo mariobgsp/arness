@@ -158,7 +158,9 @@ test("a complete event missing only its newline is kept, not discarded", async (
   );
 
   // and the file is left in a state where the next append cannot fuse onto it
-  const appended = await reopened.appendEvent("user_message", { text: "after" });
+  const appended = await reopened.appendEvent("user_message", {
+    text: "after",
+  });
   assert.equal(appended.seq, 7);
   const lines = (await readFile(session.path, "utf8")).trim().split("\n");
   assert.equal(lines.length, 7);
@@ -182,7 +184,11 @@ test("a tear on a LIVE session cannot fuse the next append", async () => {
     kind?: string;
     data?: { text?: string };
   };
-  assert.equal(last.kind, "user_message", "the append is the last readable line");
+  assert.equal(
+    last.kind,
+    "user_message",
+    "the append is the last readable line",
+  );
   assert.equal(last.data?.text, "after live tear");
 });
 

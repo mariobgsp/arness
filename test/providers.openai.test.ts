@@ -346,7 +346,10 @@ test("a large burst of COMPLETE frames parses whatever the chunk size", async ()
       { length: count },
       () => 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n',
     ).join("") + "data: [DONE]\n\n";
-  assert.ok(body.length > 1024 * 1024, "the burst must exceed the old 1 MB cap");
+  assert.ok(
+    body.length > 1024 * 1024,
+    "the burst must exceed the old 1 MB cap",
+  );
 
   for (const size of [body.length, 64 * 1024]) {
     const source = (async function* () {

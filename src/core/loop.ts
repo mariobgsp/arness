@@ -232,7 +232,11 @@ export async function runTurn(
         for (const call of calls) {
           if (deps.signal?.aborted || truncated) break;
           emit({ type: "tool_call", call });
-          const outcome = await deps.registry.run(call.name, call.args, toolCtx);
+          const outcome = await deps.registry.run(
+            call.name,
+            call.args,
+            toolCtx,
+          );
           emit({
             type: "tool_result",
             name: call.name,

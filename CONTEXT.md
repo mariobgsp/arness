@@ -79,11 +79,18 @@ harness. Extensions exist for your additions, and for third-party integration la
    optimization covers it, routre is switched off.
 7. **Optimization is measured, not asserted.** Every optimizer reports tokens
    before/after and cache-hit influence, or it does not ship.
-8. **Theme by template, not by reimplementation.** arness reads the staged omarchy
-   theme for the ~12 tokens it actually uses, with fallbacks, and ships an
+8. **Theme: follow omarchy, with two builtin variants.** arness reads the staged
+   omarchy theme for the ~12 tokens it actually uses, and ships an
    `arness.json.tpl` under `~/.config/omarchy/themed/` so omarchy themes it like any
    other application. Reimplementing the full token cascade is out of scope;
-   `omarchy-theme-color --all` is the golden reference.
+   `omarchy-theme-color --all` is the golden reference. Builtin palettes are **dark
+   (the default) and light** — two variants, not one:
+   - `theme.mode: "auto"` (default) — use omarchy when a staged theme exists. Any token
+     omarchy does not supply falls back to the builtin variant **matching omarchy's own
+     `mode`**, so a light omarchy theme never degrades into dark constants. With no
+     omarchy theme at all, the fallback is builtin **dark**.
+   - `"dark"` / `"light"` — force that builtin palette, ignoring omarchy.
+   `loadTheme()` reports `{theme, source, variant}`, and `--print-theme` prints all three.
 9. **Optimizer scope = cache breakpoints + prefix stability + tool-output compression
    - max_tokens clamp.** In-flight coalescing is **deferred**: the local gateway ran for
    a long time without it and still left prompt caching disabled, so it was never the
