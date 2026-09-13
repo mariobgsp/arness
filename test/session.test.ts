@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSession, readTail, ROOT_BRANCH } from "../src/core/session.ts";
@@ -242,7 +249,11 @@ test("a newline-less line that parses but is NOT an event is salvaged, not kept"
   const reopened = await openSession({ path: session.path, cwd: "/work" });
   assert.equal(reopened.events.length, 5, "it is not an event");
   const raw = await readFile(session.path, "utf8");
-  assert.equal(raw.includes('"id":"x"'), false, "and it is not left in the log");
+  assert.equal(
+    raw.includes('"id":"x"'),
+    false,
+    "and it is not left in the log",
+  );
 });
 
 test("a torn final line moves to a .bak before the next append", async () => {
