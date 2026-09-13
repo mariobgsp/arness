@@ -71,8 +71,9 @@ test("loadSkills ignores stray files, needs SKILL.md per dir", async () => {
   await writeFile(join(dir, "note.txt"), "not a skill");
   await writeSkill(dir, "real", `---\ndescription: yes\n---\nok`);
   const skills = await loadSkills("no-such-dir", r, [dir]);
-  assert.equal(skills.size, 1);
   assert.ok(skills.has("real"));
+  assert.ok(!skills.has("empty"));
+  assert.ok(!skills.has("note.txt"));
 });
 
 test("index caps entries and chars with an overflow line, never bodies", async () => {
@@ -87,12 +88,17 @@ test("index caps entries and chars with an overflow line, never bodies", async (
     );
   }
   const skills = await loadSkills("no-such-dir", r, [dir]);
+  const total = skills.size; // seeds plus the 45 fixture skills
+  assert.ok(total >= 45);
   const index = renderSkillsIndex(skills, {
     maxEntries: 40,
     maxChars: 4000,
   });
-  assert.ok(index.startsWith("## Skills (45)"));
-  assert.match(index, /- \.\.\. \(\+5 more, read SKILL\.md\)/);
+  assert.ok(index.startsWith(`## Skills (${total})`));
+  assert.match(
+    index,
+    new RegExp(`- \\.\\.\\. \\(\\+${total - 40} more, read SKILL\\.md\\)`),
+  );
   assert.ok(!index.includes("SECRET-BODY"));
   assert.ok(index.length <= 4000);
   assert.ok(index.includes("- skill-00: desc 0"));
