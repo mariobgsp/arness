@@ -197,7 +197,27 @@ export async function main(argv: string[]): Promise<number> {
   }
 
   if (cli.printConfig) {
-    console.log(JSON.stringify(cfg, null, 2));
+    // Never print live secrets: --print-config output gets pasted into chats
+    // and issues, and a printed key is burned. Explicitly listed fields are
+    // deliberate: a generic deep-redactor hides future secrets silently, while
+    // this list is reviewable. apiKeyEnv stays — it is a variable NAME.
+    // Empty stays empty so "no key configured" remains visible.
+    const safe = {
+      ...cfg,
+      apiKey:
+        typeof cfg.apiKey === "string" && cfg.apiKey !== ""
+          ? "[redacted]"
+          : cfg.apiKey,
+      search: {
+        ...cfg.search,
+        apiKey:
+          typeof cfg.search.apiKey === "string" &&
+          cfg.search.apiKey !== ""
+            ? "[redacted]"
+            : cfg.search.apiKey,
+      },
+    };
+    console.log(JSON.stringify(safe, null, 2));
     return 0;
   }
 

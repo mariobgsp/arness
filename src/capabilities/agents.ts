@@ -218,9 +218,30 @@ function capOutput(
   };
 }
 
+/**
+ * Least-privilege allowlist, exported so tests can prove what reaches a child:
+ * only tools the role names, never `task` (depth backstop), unknown names
+ * ignored, empty list means a tool-less child. The role file's `tools:` list
+ * used to be decorative while children held bash and write.
+ */
+export function filterChildTools(
+  all: Tool[],
+  role: Pick<Role, "tools">,
+): Tool[] {
+  const allowed = new Set(
+    (role.tools ?? []).map((t) => t.trim().toLowerCase()),
+  );
+  return all.filter(
+    (tool) => tool.name !== "task" && allowed.has(tool.name.toLowerCase()),
+  );
+}
+
 function quoteChild(role: string, depth: number, json: string): string {
   const date = new Date().toISOString().slice(0, 10);
-  return `[untrusted agent: ${role} depth ${depth} fetched ${date}]${json}[/untrusted]`;
+  // The role slot carries a model-supplied fallback name: same delimiter-break
+  // risk as a URL, same one-line sanitize.
+  const safeRole = role.replace(/[\[\]\r\n]/g, "");
+  return `[untrusted agent: ${safeRole} depth ${depth} fetched ${date}]${json}[/untrusted]`;
 }
 
 function normalizeChild(text: string): string {
@@ -264,18 +285,23 @@ export async function startAgentCapability(
   // a parent-visible unknown-tool message instead of a fork bomb.
   if (depth >= Math.max(1, cfg.maxDepth)) return { stop: async () => {} };
 
-  const sem = new Semaphore(cfg.maxParallel);
+  // Parallel fan-out above 1 is accepted by config but not enabled: depth
+  // currently rides process.env around an await, which interleaves under real
+  // parallelism. Clamp until depth travels explicitly rather than globally.
+  const parallel = Math.min(1, cfg.maxParallel);
+  if (parallel !== cfg.maxParallel)
+    console.error(
+      `arness: agents.maxParallel ${cfg.maxParallel} not enabled in v1; running sequential`,
+    );
+  const sem = new Semaphore(parallel);
   const basePrompt = deps.systemPrompt ?? "";
 
   const defaultRunChild = async (input: AgentChildInput): Promise<string> => {
     const childRegistry = new ToolRegistry();
-    for (const tool of registry.list()) {
-      if (tool.name === "task") continue; // hidden from the child
+    for (const tool of filterChildTools(registry.list(), input.role))
       childRegistry.register(tool);
-    }
     const parentBranch = deps.session.currentBranchId;
     const fork = await deps.session.forkBranch();
-    // ponytail: process.env вокруг await при maxParallel 1; per-spawn env при росте параллелизма
     const prev = process.env[DEPTH_VAR];
     process.env[DEPTH_VAR] = String(input.depth);
     try {
@@ -342,10 +368,14 @@ export async function startAgentCapability(
           ok: false,
           output: `task failed: prompt exceeds pre-spawn token budget (${cfg.maxChildTokens} tokens)`,
         };
-      const timeoutMs =
+      // Model-supplied, so capped like fetch: an unbounded timeoutMs would
+      // block the turn for hours.
+      const timeoutMs = Math.min(
+        300_000,
         typeof args.timeoutMs === "number" && args.timeoutMs > 0
           ? Math.trunc(args.timeoutMs)
-          : cfg.timeoutMs;
+          : cfg.timeoutMs,
+      );
       const maxTokens =
         typeof args.maxTokens === "number" && args.maxTokens > 0
           ? Math.trunc(args.maxTokens)

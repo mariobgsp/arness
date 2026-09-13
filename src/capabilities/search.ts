@@ -45,6 +45,11 @@ export const SEARCH_SYSTEM_NOTE =
 export const PER_RESULT_CAP = 4000;
 export const GLOBAL_WEB_CEILING = 20_000;
 const MAX_FETCHES_PER_TURN = 5;
+// Session backstops (10x the per-search budgets): the per-search counters reset
+// on every web_search, so without these a search-then-fetch loop inside one
+// turn never binds.
+const MAX_SESSION_FETCHES = 50;
+const MAX_SESSION_CHARS = 200_000;
 const MAX_BODY_BYTES = 1_048_576;
 const MAX_REDIRECTS = 3;
 const HOST_PACING_MS = 1000;
@@ -199,8 +204,12 @@ export class TavilyProvider implements SearchProvider {
 /** Wrap one model-visible chunk: source, date, and a cut marker when capped. */
 export function labelChunk(url: string, text: string, cut: number): string {
   const date = new Date().toISOString().slice(0, 10);
+  // The URL slot is attacker-influenced (redirect Location chains, vendor SERP
+  // data): a raw `][/untrusted]` plus newline would forge a delimiter break in
+  // model context. Strip brackets and line breaks from the label.
+  const safeUrl = url.replace(/[\[\]\r\n]/g, "");
   const body = cut > 0 ? `${text}\u2026[truncated ${cut} chars]\u2026` : text;
-  return `[untrusted web: ${url} fetched ${date}]${body}[/untrusted]`;
+  return `[untrusted web: ${safeUrl} fetched ${date}]${body}[/untrusted]`;
 }
 
 /** Per-result cap; returns the capped text plus how many chars were cut. */
@@ -336,6 +345,8 @@ interface FetchState {
   robots: Map<string, boolean>;
   fetchesSinceSearch: number;
   webCharsUsed: number;
+  sessionFetches: number;
+  sessionChars: number;
 }
 
 function tryRegister(registry: ToolRegistry, tool: Tool): boolean {
@@ -375,6 +386,8 @@ export async function startSearchCapability(
     robots: new Map(),
     fetchesSinceSearch: 0,
     webCharsUsed: 0,
+    sessionFetches: 0,
+    sessionChars: 0,
   };
 
   const acquire = async (signal?: AbortSignal): Promise<void> => {
@@ -407,22 +420,30 @@ export async function startSearchCapability(
       const ctl = new AbortController();
       const t = setTimeout(() => ctl.abort(), ROBOTS_TIMEOUT_MS);
       t.unref?.();
-      const res = await fetchFn(`${origin}/robots.txt`, {
-        headers: { "User-Agent": USER_AGENT },
-        redirect: "follow",
-        signal: ctl.signal,
-      });
-      clearTimeout(t);
-      if (!res.ok) {
-        st.robots.set(origin, true); // unreadable robots: allow, never fatal
-        return true;
+      // The caller's abort must reach the robots fetch too; otherwise a turn
+      // abort during robots lookup still waits out the 5s timeout.
+      const onAbort = (): void => ctl.abort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        const res = await fetchFn(`${origin}/robots.txt`, {
+          headers: { "User-Agent": USER_AGENT },
+          redirect: "follow",
+          signal: ctl.signal,
+        });
+        if (!res.ok) {
+          st.robots.set(origin, true); // unreadable robots: allow, never fatal
+          return true;
+        }
+        const text = await res.text();
+        const blocked = text
+          .split("\n")
+          .some((l) => /^\s*disallow\s*:\s*\//i.test(l));
+        st.robots.set(origin, !blocked);
+        return !blocked;
+      } finally {
+        clearTimeout(t);
+        signal?.removeEventListener("abort", onAbort);
       }
-      const text = await res.text();
-      const blocked = text
-        .split("\n")
-        .some((l) => /^\s*disallow\s*:\s*\//i.test(l));
-      st.robots.set(origin, !blocked);
-      return !blocked;
     } catch {
       st.robots.set(origin, true);
       return true;
@@ -437,12 +458,27 @@ export async function startSearchCapability(
     const ctl = new AbortController();
     const onAbort = (): void => ctl.abort();
     ctxSignal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    let timeoutReject: ((err: Error) => void) | null = null;
+    const timer = setTimeout(() => {
+      ctl.abort();
+      timeoutReject?.(new Error(`fetch timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
     timer.unref?.();
-    try {
+    // Race, not just abort: aborting the signal stops cooperative fetches, but
+    // a hung socket whose fetch ignores it would hang the turn forever.
+    const run = async (): Promise<{
+      finalUrl: string;
+      contentType: string;
+      bytes: Uint8Array;
+    }> => {
       let current = url;
       for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-        const u = new URL(current);
+        let u: URL;
+        try {
+          u = new URL(current);
+        } catch {
+          throw new Error("fetch failed: bad url");
+        }
         if (!(await robotsAllowed(u, ctl.signal)))
           throw new Error(`fetch blocked by robots.txt: ${u.origin}`);
         await pace(u.host, ctl.signal);
@@ -478,7 +514,11 @@ export async function startSearchCapability(
           if (!loc) throw new Error("fetch failed: redirect without location");
           if (hop === MAX_REDIRECTS)
             throw new Error("fetch failed: too many redirects");
-          current = new URL(loc, current).toString();
+          try {
+            current = new URL(loc, current).toString();
+          } catch {
+            throw new Error("fetch failed: bad redirect location");
+          }
           continue;
         }
         if (res.status === 401 || res.status === 402 || res.status === 403)
@@ -495,8 +535,17 @@ export async function startSearchCapability(
         };
       }
       throw new Error("fetch failed: too many redirects");
+    };
+    try {
+      return await Promise.race([
+        run(),
+        new Promise<never>((_, reject) => {
+          timeoutReject = reject;
+        }),
+      ]);
     } finally {
       clearTimeout(timer);
+      timeoutReject = null;
       ctxSignal?.removeEventListener("abort", onAbort);
     }
   };
@@ -534,11 +583,46 @@ export async function startSearchCapability(
               (d): d is string => typeof d === "string",
             )
           : undefined;
-        const results = await provider.search(
-          query,
-          { count, ...(domains ? { domains } : {}) },
-          ctx.signal,
-        );
+        // Brave has no timeout of its own and the loop has no wall-clock bound:
+        // a hung socket would hang the turn until the user kills it. Race the
+        // request against the timeout AND abort the underlying fetch, so a
+        // non-cooperative hanging fetch cannot outlive the race either way.
+        const ctl = new AbortController();
+        let timeoutReject: ((err: Error) => void) | null = null;
+        const timer = setTimeout(() => {
+          ctl.abort();
+          timeoutReject?.(new Error(`timed out after ${cfg.timeoutMs}ms`));
+        }, cfg.timeoutMs);
+        timer.unref?.();
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          ctl.abort();
+        };
+        ctx.signal?.addEventListener("abort", onAbort, { once: true });
+        let results;
+        try {
+          results = await Promise.race([
+            provider.search(
+              query,
+              { count, ...(domains ? { domains } : {}) },
+              ctl.signal,
+            ),
+            new Promise<never>((_, reject) => {
+              timeoutReject = reject;
+            }),
+          ]);
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith("timed out after"))
+            return {
+              ok: false,
+              output: `web_search failed: ${err.message}`,
+            };
+          throw err;
+        } finally {
+          clearTimeout(timer);
+          timeoutReject = null;
+          ctx.signal?.removeEventListener("abort", onAbort);
+        }
         // A new search turn: fresh fetch budget and web-context budget.
         st.fetchesSinceSearch = 0;
         st.webCharsUsed = 0;
@@ -552,6 +636,7 @@ export async function startSearchCapability(
               : r.snippet;
           const { text, cut } = capText(snippet, Math.min(perResult, room));
           st.webCharsUsed += text.length;
+          st.sessionChars += text.length;
           lines.push(
             labelChunk(
               r.url,
@@ -616,14 +701,28 @@ export async function startSearchCapability(
             ok: false,
             output: "web_fetch failed: at most 5 fetches per search turn",
           };
+        if (st.sessionFetches >= MAX_SESSION_FETCHES)
+          return {
+            ok: false,
+            output: "web_fetch failed: session fetch budget exhausted",
+          };
+        if (st.sessionChars >= MAX_SESSION_CHARS)
+          return {
+            ok: false,
+            output: "web_fetch failed: session web-text budget exhausted",
+          };
         const maxChars =
           typeof args.maxChars === "number"
             ? Math.min(8000, Math.max(1, Math.trunc(args.maxChars)))
             : Math.min(8000, cfg.maxChars);
-        const timeoutMs =
+        // Model-supplied, so capped: an unbounded timeoutMs would block the turn
+        // for hours on a hung socket.
+        const timeoutMs = Math.min(
+          60_000,
           typeof args.timeoutMs === "number" && args.timeoutMs > 0
             ? Math.trunc(args.timeoutMs)
-            : cfg.timeoutMs;
+            : cfg.timeoutMs,
+        );
         const cached = st.urlCache.get(url);
         let finalUrl = url;
         let contentType = "";
@@ -637,14 +736,17 @@ export async function startSearchCapability(
             contentType = fetched.contentType;
             bytes = fetched.bytes.length;
             const ct = contentType.toLowerCase();
+            // No carve-out for a missing content-type: binary-over-plain-HTTP
+            // would otherwise decode to garbage delivered ok:true into context.
             if (
               !ct.startsWith("text/html") &&
-              !ct.startsWith("text/plain") &&
-              contentType !== ""
+              !ct.startsWith("text/plain")
             )
               return {
                 ok: false,
-                output: `web_fetch failed: unsupported content-type ${contentType}`,
+                output: `web_fetch failed: unsupported content-type ${
+                  contentType === "" ? "(missing)" : contentType
+                }`,
               };
             let decoded: string;
             try {
@@ -665,12 +767,14 @@ export async function startSearchCapability(
           text = cached;
         }
         st.fetchesSinceSearch += 1;
+        st.sessionFetches += 1;
         const room = Math.max(0, GLOBAL_WEB_CEILING - st.webCharsUsed);
         const { text: capped, cut: capCut } = capText(
           text,
           Math.min(maxChars, room),
         );
         st.webCharsUsed += capped.length;
+        st.sessionChars += capped.length;
         const truncated = capCut > 0 || text.length > maxChars;
         const totalCut = Math.max(0, text.length - capped.length);
         return {
@@ -695,6 +799,8 @@ export async function startSearchCapability(
       st.lastHostAt.clear();
       st.fetchesSinceSearch = 0;
       st.webCharsUsed = 0;
+      st.sessionFetches = 0;
+      st.sessionChars = 0;
       registry.unregister("web_search");
       registry.unregister("web_fetch");
     },

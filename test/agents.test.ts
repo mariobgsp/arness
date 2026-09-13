@@ -14,9 +14,11 @@ import {
   stopAgentCapability,
   loadRoles,
   parseRoleFile,
+  filterChildTools,
   DEPTH_VAR,
   type AgentChildInput,
 } from "../src/capabilities/agents.ts";
+import type { Tool } from "../src/tools/registry.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -272,5 +274,65 @@ test("core collision skips with a log and keeps the capability alive", async () 
     await stopAgentCapability(mgr);
   } finally {
     console.error = orig;
+  }
+});
+
+function fakeTool(name: string): Tool {
+  return {
+    name,
+    description: name,
+    parameters: { type: "object", properties: {} },
+    source: "core",
+    run: async () => ({ ok: true, output: "" }),
+  };
+}
+
+test("child registry honors the role allowlist, task never included", () => {
+  const all = ["read", "bash", "write", "task", "grep"].map(fakeTool);
+  const got = filterChildTools(all, { tools: ["read", "grep", "nope"] });
+  assert.deepEqual(
+    got.map((t) => t.name),
+    ["read", "grep"],
+  );
+  // Unknown names ignored, task excluded even if named, empty means tool-less.
+  assert.deepEqual(
+    filterChildTools(all, { tools: ["task"] }).map((t) => t.name),
+    [],
+  );
+  assert.deepEqual(filterChildTools(all, { tools: [] }).map((t) => t.name), []);
+});
+
+test("task caps model timeoutMs instead of blocking for hours", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"], now: 0 });
+  try {
+    const h = await harness();
+    const registry = new ToolRegistry();
+    const mgr = await startAgentCapability(h.config.agents, registry, {
+      session: h.session,
+      provider: h.provider,
+      config: h.config,
+      cwd: h.root,
+      runChild: fixtureChild(["--hang"]),
+    });
+    try {
+      const p = registry.run(
+        "task",
+        { description: "hang", prompt: "never reply", timeoutMs: 99999999 },
+        { cwd: h.root },
+      );
+      let out = null;
+      for (let i = 0; i < 40 && out === null; i++) {
+        await new Promise((r) => setImmediate(r));
+        t.mock.timers.tick(30_000);
+        out = await Promise.race([p, Promise.resolve(null)]);
+      }
+      assert.ok(out !== null, "task settled within mocked 20min");
+      assert.equal(out.ok, false);
+      assert.match(out.output, /timed out after 300000ms/);
+    } finally {
+      await stopAgentCapability(mgr);
+    }
+  } finally {
+    t.mock.timers.reset();
   }
 });
