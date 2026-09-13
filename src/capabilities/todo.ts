@@ -34,6 +34,9 @@ export interface TodoItem {
   owner: string | null;
   activeForm: string | null;
   blockedBy: number[];
+  /** Free-form bag for callers that need to hang their own fields off a task;
+   *  never interpreted here. */
+  metadata?: Record<string, unknown>;
 }
 
 export interface TodoState {
@@ -43,6 +46,8 @@ export interface TodoState {
 
 export interface TodoManager {
   stop(): void;
+  /** Current list; a live view for the guard and other readers. */
+  snapshot(): TodoState;
 }
 
 const NOTE_KIND = "todo";
@@ -145,6 +150,7 @@ export function addItem(
     owner: typeof args.owner === "string" ? args.owner : null,
     activeForm: typeof args.activeForm === "string" ? args.activeForm : null,
     blockedBy,
+    ...(isRecord(args.metadata) ? { metadata: { ...args.metadata } } : {}),
   };
   return {
     state: { items: [...state.items, item], nextId: state.nextId + 1 },
@@ -199,6 +205,9 @@ export function updateItem(
   if (typeof args.description === "string") next.description = args.description;
   if (typeof args.owner === "string") next.owner = args.owner;
   if (typeof args.activeForm === "string") next.activeForm = args.activeForm;
+  // Additive: a metadata patch extends the bag rather than replacing it.
+  if (isRecord(args.metadata))
+    next.metadata = { ...(next.metadata ?? {}), ...args.metadata };
   const byId = new Set(state.items.map((i) => i.id));
   for (const key of ["addBlockedBy", "removeBlockedBy"] as const) {
     const list = args[key];
@@ -282,6 +291,7 @@ export function restoreTodo(
         blockedBy: Array.isArray(raw.blockedBy)
           ? raw.blockedBy.filter((b): b is number => typeof b === "number")
           : [],
+        ...(isRecord(raw.metadata) ? { metadata: { ...raw.metadata } } : {}),
       });
     }
     return {
@@ -381,6 +391,10 @@ export function startTodoCapability(
             items: { type: "number" },
             description: "ids that must complete first",
           },
+          metadata: {
+            type: "object",
+            description: "free-form bag of caller-defined fields",
+          },
         },
         ["subject"],
       ) as never,
@@ -404,6 +418,10 @@ export function startTodoCapability(
           activeForm: { type: "string" },
           addBlockedBy: { type: "array", items: { type: "number" } },
           removeBlockedBy: { type: "array", items: { type: "number" } },
+          metadata: {
+            type: "object",
+            description: "merge into the task's metadata bag",
+          },
         },
         ["id"],
       ) as never,
@@ -420,6 +438,24 @@ export function startTodoCapability(
       run: async (args) => withMutation(deleteItem(state, args)),
     },
     {
+      name: "todo_get",
+      description: "Show one task by id, including its metadata bag.",
+      source: "capability",
+      parameters: schema({ id: { type: "number", description: "task id" } }, [
+        "id",
+      ]) as never,
+      run: async (args: Record<string, unknown>): Promise<ToolOutcome> => {
+        const id = args.id;
+        const item =
+          typeof id === "number"
+            ? state.items.find((i) => i.id === id)
+            : undefined;
+        if (item === undefined)
+          return { ok: false, output: `todo failed: no todo with id ${String(id)}` };
+        return { ok: true, output: JSON.stringify(item, null, 2) };
+      },
+    },
+    {
       name: "todo_clear",
       description: "Tombstone every task in the list.",
       source: "capability",
@@ -433,6 +469,9 @@ export function startTodoCapability(
   return {
     stop(): void {
       for (const tool of tools) registry.unregister(tool.name);
+    },
+    snapshot(): TodoState {
+      return state;
     },
   };
 }

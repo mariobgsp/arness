@@ -125,6 +125,20 @@ describe("todo state machine", () => {
     assert.equal(parseStatus("IN_PROGRESS"), null);
     assert.equal(parseStatus(3), null);
   });
+
+  it("carries a metadata bag: add sets it, update extends it, restore keeps it", () => {
+    let state = addItem({ items: [], nextId: 1 }, {
+      subject: "a",
+      metadata: { pr: 7 },
+    }).state;
+    assert.deepEqual(state.items[0]?.metadata, { pr: 7 });
+    state = updateItem(state, { id: 1, metadata: { branch: "main" } }).state;
+    assert.deepEqual(state.items[0]?.metadata, { pr: 7, branch: "main" });
+    const restored = restoreTodo([
+      { kind: "note", data: { kind: "todo", snapshot: state } },
+    ]);
+    assert.deepEqual(restored.items[0]?.metadata, { pr: 7, branch: "main" });
+  });
 });
 
 describe("todo restore", () => {
@@ -191,6 +205,7 @@ describe("todo capability over a real session", () => {
       "todo_add",
       "todo_clear",
       "todo_delete",
+      "todo_get",
       "todo_list",
       "todo_update",
     ]);
@@ -254,5 +269,22 @@ describe("todo capability over a real session", () => {
       ?.run({ id: 42, status: "completed" }, { cwd: "/tmp" });
     assert.equal(refused?.ok, false);
     assert.match(refused?.output ?? "", /todo failed: no todo with id 42/);
+  });
+
+  it("todo_get returns one item with its metadata, and refuses an unknown id", async () => {
+    const session = await scratchSession();
+    const registry = new ToolRegistry();
+    startTodoCapability(session, registry);
+    await registry
+      .get("todo_add")
+      ?.run({ subject: "a", metadata: { pr: 7 } }, { cwd: "/tmp" });
+    const got = await registry.get("todo_get")?.run({ id: 1 }, { cwd: "/tmp" });
+    assert.equal(got?.ok, true);
+    assert.match(got?.output ?? "", /"pr": 7/);
+    const missing = await registry
+      .get("todo_get")
+      ?.run({ id: 9 }, { cwd: "/tmp" });
+    assert.equal(missing?.ok, false);
+    assert.match(missing?.output ?? "", /no todo with id 9/);
   });
 });
