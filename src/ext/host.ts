@@ -121,6 +121,12 @@ export function createHost(deps: HostDeps): HostHandle {
       }
       if (!outcome.done) {
         deps.disable(owner, `tool ${def.name} timed out`);
+        // The loser keeps running in the background (spawns, writes, sockets
+        // can still land after disable). Name it so a later mystery mutation
+        // has a suspect, not a ghost.
+        deps.log(
+          `[ext:${owner}] tool ${def.name} timed out after ${TOOL_TIMEOUT_MS}ms; disabled, but its run may still complete in the background`,
+        );
         return {
           ok: false,
           output: `${def.name} timed out after ${TOOL_TIMEOUT_MS}ms`,

@@ -47,12 +47,24 @@ export interface LoadSummary {
   skipped: { name: string; reason: string }[];
 }
 
-function configReader(config: ArnessConfig): ConfigReader {
+/**
+ * Owner-scoped config reader. Extensions see only their own namespace plus a
+ * short list of display-safe globals — never keys, tokens, or siblings'
+ * sections. A broad reader here once exposed live apiKeys to any extension
+ * that asked, exfiltratable through tool output or sockets, and --print-config
+ * redaction does not cover that path.
+ */
+const SAFE_CONFIG_KEYS = new Set(["model", "theme.mode"]);
+
+function configReader(config: ArnessConfig, owner: string): ConfigReader {
   // SAFETY: ArnessConfig is a plain JSON-shaped object; the reader only
   // traverses own properties along a dotted path and returns the leaf found.
   const root = config as unknown as Record<string, ConfigValue>;
+  const prefix = `${owner}.`;
   return {
     get(key: string): ConfigValue {
+      if (key !== owner && !key.startsWith(prefix) && !SAFE_CONFIG_KEYS.has(key))
+        return undefined;
       const parts = key.split(".");
       let cur: ConfigValue = root;
       for (const p of parts) {
@@ -98,6 +110,10 @@ export class ExtensionLoader {
   constructor(opts: LoaderOptions) {
     this.#opts = opts;
     opts.bus.onOwnerFailed = (owner, where) => this.disable(owner, where);
+    // A veto is allowed, so unlike a failure it must be visible every time:
+    // silent veto-all would read as a broken model instead of a guard.
+    opts.bus.onVeto = (owner, tool) =>
+      this.#opts.log(`[ext] veto: ${owner} blocked ${tool}`);
   }
 
   list(): ExtRecord[] {
@@ -235,7 +251,7 @@ export class ExtensionLoader {
       commands: o.commands,
       builtinCommands: o.builtinCommands,
       hooks: o.bus,
-      config: configReader(o.config),
+      config: configReader(o.config, name),
       cwd: o.config.cwd,
       sessionId: o.sessionId,
       log: (msg) => o.log(`[ext:${name}] ${msg}`),

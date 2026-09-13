@@ -103,7 +103,7 @@ export async function runLocal(
     case "/help":
       if (cmd.args.length > 0)
         throw new CommandError("/help takes no arguments");
-      return { output: helpText(), quit: false };
+      return { output: helpText(extra), quit: false };
     case "/quit":
       if (cmd.args.length > 0)
         throw new CommandError("/quit takes no arguments");

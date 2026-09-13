@@ -7,6 +7,13 @@
  * loop's own estimate. Status writes throttle to ~100ms.
  */
 
+/**
+ * Pinned blessed import: this is the ONE sanctioned core import outside the
+ * host surface, because the plan requires a single chars/4 estimator everywhere
+ * and a copy here would let the two numbers disagree. If core/tokens renames
+ * this export, this extension fails closed at import (skipped with a warning),
+ * never silently. Do not add further core imports.
+ */
 import { CHARS_PER_TOKEN } from "../../src/core/tokens.ts";
 
 import type { ArnessHost } from "../../src/ext/types.ts";

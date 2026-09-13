@@ -321,6 +321,11 @@ export interface TuiDeps {
   onThemeMode?: (mode: ThemeMode) => void;
   /** Extension slash commands, dispatched after the builtins. */
   extCommands?: ExtCommandTable;
+  /**
+   * Extension gate (hooks plus veto). Without it the TUI bypasses every guard:
+   * no turn hooks, no stream hooks, no vetoes. Same field print mode passes.
+   */
+  ext?: LoopDeps["ext"];
 }
 
 export async function startTui(
@@ -430,6 +435,7 @@ export async function startTui(
       signal: controller.signal,
       emit,
       totals: status.totals,
+      ext: deps.ext,
     };
     try {
       const result: TurnResult = await runTurn(loopDeps, prompt);

@@ -207,7 +207,7 @@ export function labelChunk(url: string, text: string, cut: number): string {
   // The URL slot is attacker-influenced (redirect Location chains, vendor SERP
   // data): a raw `][/untrusted]` plus newline would forge a delimiter break in
   // model context. Strip brackets and line breaks from the label.
-  const safeUrl = url.replace(/[[\]\r\n]/g, "");
+  const safeUrl = url.replace(/[\[\]\r\n]/g, "");
   const body = cut > 0 ? `${text}\u2026[truncated ${cut} chars]\u2026` : text;
   return `[untrusted web: ${safeUrl} fetched ${date}]${body}[/untrusted]`;
 }

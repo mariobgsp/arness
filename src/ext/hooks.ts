@@ -52,6 +52,9 @@ async function settle(
 export class HookBus {
   #handlers = new Map<HookName, Entry[]>();
   onOwnerFailed: ((owner: string, where: string) => void) | null = null;
+  /** Fired on every veto (vetoes are allowed, so unlike failures they need
+   *  their own visibility or veto-all reads as a broken model). */
+  onVeto: ((owner: string, tool: string) => void) | null = null;
 
   add(owner: string, name: HookName, fn: HookHandler): void {
     const list = this.#handlers.get(name) ?? [];
@@ -106,15 +109,18 @@ export class HookBus {
       list.map((e) => settle(e, payload, BEFORE_TOOL_TIMEOUT_MS)),
     );
     const failed = new Set<string>();
-    for (const r of done) {
+    for (let i = 0; i < done.length; i++) {
+      const r = done[i]!;
+      const owner = list[i]?.owner ?? "unknown";
       if (!r.ok) {
-        if (!failed.has(r.owner)) {
-          failed.add(r.owner);
-          this.#fail(r.owner, "before_tool", r.why);
+        if (!failed.has(owner)) {
+          failed.add(owner);
+          this.#fail(owner, "before_tool", r.why);
         }
         continue;
       }
       if (r.value && typeof r.value === "object" && r.value.veto === true) {
+        this.onVeto?.(owner, name);
         return {
           veto: true,
           ...(typeof r.value.reason === "string"

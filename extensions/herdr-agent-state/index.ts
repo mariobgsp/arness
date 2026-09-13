@@ -39,7 +39,9 @@ function notify(
 
 export default function setup(host: ArnessHost): void {
   const fromEnv = process.env[SOCK_ENV] ?? "";
-  const fromConfig = host.config.get("agentState.sock");
+  // Config namespace matches the extension directory name: the owner-scoped
+  // reader only serves `<owner>.*`, so this key must live under it.
+  const fromConfig = host.config.get("herdr-agent-state.sock");
   const sockPath =
     fromEnv === ""
       ? typeof fromConfig === "string"

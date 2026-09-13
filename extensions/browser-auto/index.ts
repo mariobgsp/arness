@@ -122,8 +122,12 @@ export default function setup(host: ArnessHost): void {
     }
   }
 
-  host.on("session_end", () => {
-    void shutdown();
+  // Awaited, not fire-and-forget: emit() waits for hook results, so returning
+  // the promise lets session_end actually finish the POST/kill/lock-rm before
+  // the process tears everything down. A detached, unref'd child with an
+  // in-flight shutdown was an orphan with a lockfile.
+  host.on("session_end", async () => {
+    await shutdown();
   });
 
   async function call(

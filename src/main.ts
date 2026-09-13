@@ -360,6 +360,7 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
         contextWindow: limits.contextWindow,
         themeMode: cfg.theme.mode,
         ...(ext ? { extCommands: ext.commands } : {}),
+        ...(ext ? { ext: ext.gate } : {}),
       },
       { debug: cli.debug, verbose: cli.debug },
     );
