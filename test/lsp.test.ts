@@ -198,7 +198,7 @@ test("init order: initialize -> initialized, params carry rootUri plus workspace
   const mgr = await start(registry, dir, log);
   try {
     const out = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );
@@ -236,7 +236,7 @@ test("init timeout marks dead without ever sending initialized", async () => {
   const pid = { current: 0 };
   try {
     const out = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: join(dir, "main.py"), line: 1, character: 1 },
       ctx(dir),
     );
@@ -264,7 +264,7 @@ test("bad headers are counted and dropped, init still succeeds", async () => {
   try {
     // init happens lazily on first tool use; --bad-header poisons first
     const out = await registry.run(
-      "lsp.hover",
+      "lsp_hover",
       { path: file, line: 2, character: 5 },
       ctx(dir),
     );
@@ -285,7 +285,7 @@ test("sync: didOpen version 1 then Full didChange version 2", async () => {
   const mgr = await start(registry, dir, log);
   try {
     await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );
@@ -311,7 +311,7 @@ test("sync: definition sends 0-based wire positions for 1-based tool input", asy
   const mgr = await start(registry, dir, log);
   try {
     await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 3, character: 5 },
       ctx(dir),
     );
@@ -411,17 +411,17 @@ test("diagnostics tool: --stale-diag keeps the newer publish, filters severity",
   const registry = new ToolRegistry();
   const mgr = await start(registry, dir, log, ["--stale-diag"]);
   try {
-    await registry.run("lsp.diagnostics", { path: file }, ctx(dir));
+    await registry.run("lsp_diagnostics", { path: file }, ctx(dir));
     const cl = [...mgr.clients.values()][0];
     await waitFor(() => (cl?.diags.size ?? 0) > 0);
-    const out = await registry.run("lsp.diagnostics", { path: file }, ctx(dir));
+    const out = await registry.run("lsp_diagnostics", { path: file }, ctx(dir));
     assert.equal(out.ok, true);
     assert.match(out.output, /new diag/);
     assert.ok(!out.output.includes("old diag"));
     assert.equal(out.meta?.version, 10);
     assert.equal(out.meta?.server, "python");
     const filtered = await registry.run(
-      "lsp.diagnostics",
+      "lsp_diagnostics",
       { path: file, severity: "warning" },
       ctx(dir),
     );
@@ -430,7 +430,7 @@ test("diagnostics tool: --stale-diag keeps the newer publish, filters severity",
     assert.equal(diagPasses({ severity: 4 }, severityRank("info")), false);
     assert.equal(diagPasses({}, severityRank("hint")), true); // missing = error
     const all = await registry.run(
-      "lsp.diagnostics_all",
+      "lsp_diagnostics_all",
       { root: dir },
       ctx(dir),
     );
@@ -479,13 +479,13 @@ test("definition tool: null becomes ok:true no-result", async () => {
   const mgr = await start(registry, dir, log);
   try {
     const out = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 10000, character: 1 },
       ctx(dir),
     );
     assert.deepEqual(out, { ok: true, output: "no definition found" });
     const link = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 8889, character: 1 },
       ctx(dir),
     );
@@ -530,13 +530,13 @@ test("hover tool: null becomes ok:true no-result", async () => {
   const mgr = await start(registry, dir, log);
   try {
     const none = await registry.run(
-      "lsp.hover",
+      "lsp_hover",
       { path: file, line: 10000, character: 1 },
       ctx(dir),
     );
     assert.deepEqual(none, { ok: true, output: "no hover information" });
     const some = await registry.run(
-      "lsp.hover",
+      "lsp_hover",
       { path: file, line: 2, character: 5 },
       ctx(dir),
     );
@@ -552,7 +552,7 @@ test("provider gate: --no-definition returns without a wire send", async () => {
   const mgr = await start(registry, dir, log, ["--no-definition"]);
   try {
     const out = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );
@@ -563,7 +563,7 @@ test("provider gate: --no-definition returns without a wire send", async () => {
     const text = await readFile(log, "utf8");
     assert.ok(!text.includes("textDocument/definition")); // never sent
     const hover = await registry.run(
-      "lsp.hover",
+      "lsp_hover",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );
@@ -579,7 +579,7 @@ test("unknown extension is unavailable without spawning", async () => {
   const mgr = await start(registry, dir, log);
   try {
     const out = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: join(dir, "note.zzz"), line: 1, character: 1 },
       ctx(dir),
     );
@@ -641,7 +641,7 @@ test("pending cap: the 33rd in-flight call fails fast, never throws", async () =
   try {
     const calls = Array.from({ length: 32 }, () =>
       registry.run(
-        "lsp.definition",
+        "lsp_definition",
         { path: file, line: 1, character: 1 },
         ctx(dir),
       ),
@@ -656,7 +656,7 @@ test("pending cap: the 33rd in-flight call fails fast, never throws", async () =
       10_000,
     );
     const last = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );
@@ -688,7 +688,7 @@ test("crash mid-call: ok:false unavailable, dead stays dead, no orphan", async (
   let pid: number | undefined;
   try {
     const out = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );
@@ -696,7 +696,7 @@ test("crash mid-call: ok:false unavailable, dead stays dead, no orphan", async (
     assert.match(out.output, /^lsp python unavailable: exit code 1$/);
     pid = [...mgr.clients.values()][0]?.child?.pid;
     const again = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );
@@ -743,7 +743,7 @@ test("killing the server mid-call stubs it dead with no sibling impact", async (
   let pidA: number | undefined;
   try {
     const pending = registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: fileA, line: 1, character: 1 },
       ctx(dirA),
     );
@@ -756,7 +756,7 @@ test("killing the server mid-call stubs it dead with no sibling impact", async (
     assert.match(out.output, /^lsp python unavailable: signal SIGKILL$/);
     // Sibling server untouched: go still answers from its own client.
     const sib = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: fileB, line: 1, character: 1 },
       ctx(dirB),
     );
@@ -791,12 +791,12 @@ test("idle sweeper closes two roots to zero processes", async () => {
   );
   try {
     await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: join(dirA, "m.py"), line: 1, character: 1 },
       ctx(dirA),
     );
     await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: join(dirB, "m.py"), line: 1, character: 1 },
       ctx(dirB),
     );
@@ -819,7 +819,7 @@ test("shutdown order: didClose-all, shutdown, exit; stop leaves no child", async
   let pid: number | undefined;
   try {
     await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );
@@ -846,7 +846,7 @@ test("an idled-out server is reusable, not poisoned", async () => {
   const mgr = await start(registry, dir, log, [], {}, 100);
   try {
     const first = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );
@@ -855,7 +855,7 @@ test("an idled-out server is reusable, not poisoned", async () => {
     await idleSweep(mgr);
     assert.equal(mgr.clients.size, 0);
     const second = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );
@@ -873,7 +873,7 @@ test("one root's death does not disable a sibling root", async () => {
   const mgr = await start(registry, a.dir, a.log, []);
   try {
     const first = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: a.file, line: 1, character: 1 },
       ctx(a.dir),
     );
@@ -887,13 +887,13 @@ test("one root's death does not disable a sibling root", async () => {
         [...mgr.clients.values()].find((c) => c.root === a.dir)?.dead !== null,
     );
     const second = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: b.file, line: 1, character: 1 },
       ctx(b.dir),
     );
     assert.equal(second.ok, true, "root B survives root A's death");
     const third = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: a.file, line: 1, character: 1 },
       ctx(a.dir),
     );
@@ -946,7 +946,7 @@ test("rust without Cargo.toml fails fast without spawning", async () => {
   const mgr = await startLspServers({ servers: {} }, registry);
   try {
     const out = await registry.run(
-      "lsp.definition",
+      "lsp_definition",
       { path: file, line: 1, character: 1 },
       ctx(dir),
     );

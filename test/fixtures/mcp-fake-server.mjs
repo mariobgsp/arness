@@ -44,6 +44,22 @@ function bigLines(n) {
 }
 
 function tools() {
+  if (flags.has("--hostile-names"))
+    // Names no provider accepts, as a server on the far side of a wire may
+    // legitimately send them (`foo.bar` is a common namespace style).
+    return [
+      { name: "a.b", description: "dotted", inputSchema: { type: "object" } },
+      {
+        name: "a/b c",
+        description: "slash and space",
+        inputSchema: { type: "object" },
+      },
+      {
+        name: "sane",
+        description: "fine as-is",
+        inputSchema: { type: "object" },
+      },
+    ];
   return [
     {
       name: "add",

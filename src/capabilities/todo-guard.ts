@@ -26,7 +26,7 @@ const READ_ONLY = new Set(["read", "grep", "find", "ls"]);
 function isExempt(name: string): boolean {
   return (
     READ_ONLY.has(name) ||
-    name.startsWith("lsp.") ||
+    name.startsWith("lsp_") ||
     name.startsWith("todo_") ||
     name.startsWith("crew_")
   );

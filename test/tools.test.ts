@@ -371,11 +371,12 @@ test("registry: duplicate names are rejected, bad names are rejected", () => {
     () => registry.register({ ...tool, name: "Bad Name" }),
     /invalid tool name/,
   );
-  assert.equal(validateToolName("memory.add"), null);
-  assert.equal(
-    validateToolName("Memory"),
-    'invalid tool name "Memory": lowercase letters, digits, _ and . only',
-  );
+  assert.equal(validateToolName("memory_add"), null);
+  assert.equal(validateToolName("lsp-diagnostics"), null);
+  // A dot is transmitted as a provider function name and 400s the whole
+  // request, so it must be refused here, at registration, not at the wire.
+  for (const bad of ["memory.add", "lsp.diagnostics", "a/b", "a:b", "a b"])
+    assert.match(String(validateToolName(bad)), /invalid tool name/);
   assert.equal(registry.specs().length, 1);
   assert.equal(registry.specs()[0]?.name, "sample");
 });

@@ -87,12 +87,12 @@ means error. Render `path:line:col: severity: message [source/code]` with
 
 Tools, explicit pull only:
 
-- `lsp.diagnostics {path, severity?}` resolves server plus root by markers,
+- `lsp_diagnostics {path, severity?}` resolves server plus root by markers,
   lazy-spawns, ensures `didOpen`, returns that file's cached diags filtered by
   minimum severity, or `"<file>: no diagnostics"`. Unknown server or no server
   is `{ok:false,"lsp <server> unavailable: <reason>"}`. Meta carries
   `{uri,version,count,server}`.
-- `lsp.diagnostics_all {root?, severity?}` groups every cached URI under that
+- `lsp_diagnostics_all {root?, severity?}` groups every cached URI under that
   root as `<server> <path>:...` lines, or `"no diagnostics"`.
 
 No watcher ingestion, no pull `textDocument/diagnostic`, no annotation of edit
@@ -100,16 +100,16 @@ or write output.
 
 ## Navigation
 
-`lsp.definition {path, line, character}` (1-based in, 0-based on wire): ensure
+`lsp_definition {path, line, character}` (1-based in, 0-based on wire): ensure
 open, send `textDocument/definition`, normalize `Location|Location[]|
 LocationLink[]` to `path:line:col [-> selection]` lines (target fields for
 links, 1-based). `null` is `{ok:true,output:"no definition found"}`.
-`lsp.hover {path, line, character}`: same position conversion; `MarkupContent`
+`lsp_hover {path, line, character}`: same position conversion; `MarkupContent`
 takes `value`, `MarkedString` as-is or joined with `\n`, `{language,value}`
 renders as a fenced block; `range` renders `(at path:l:c)` when present.
 Truncate contents at 4KB plus `…[truncated]`. Both gate on the advertised
 provider, race 10s, and report `-32601/-32002/-32800/-32801` as
-`lsp <server>.<op> failed: <message>`.
+`lsp <server> <op> failed: <message>`.
 
 ## Lifecycle and resources
 
@@ -165,8 +165,8 @@ name-generic and untouched. `fs.ts` untouched.
 4. Sync: didOpen/didChange-Full/version map/didClose. Check: fixture records
    open version 1 then change version 2; real `clangd --background-index`
    accepts open plus Full change on a temp `compile_commands.json` root.
-5. Diagnostics cache plus tools: handler, `lsp.diagnostics` and
-   `lsp.diagnostics_all`, severity render. Check: `--stale-diag` older version
+5. Diagnostics cache plus tools: handler, `lsp_diagnostics` and
+   `lsp_diagnostics_all`, severity render. Check: `--stale-diag` older version
    dropped; real `pyright-langserver --stdio` publishes an error for a temp
    file with an undefined name.
 6. Navigation: normalize plus render, null handling, 10s race. Check: `--hang`

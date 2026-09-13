@@ -130,15 +130,15 @@ describe("todo guard (armed)", () => {
     assert.equal(guard.beforeTool({ name: "bash" })?.veto, true);
   });
 
-  it("never blocks read-only tools, lsp.*, or the tools that satisfy it", () => {
+  it("never blocks read-only tools, lsp_*, or the tools that satisfy it", () => {
     const guard = createTodoGuard(true, () => []);
     for (const name of [
       "read",
       "grep",
       "find",
       "ls",
-      "lsp.diagnostics",
-      "lsp.definition",
+      "lsp_diagnostics",
+      "lsp_definition",
       "todo_list",
       "todo_add",
       "todo_get",

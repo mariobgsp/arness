@@ -60,7 +60,7 @@ become `[<type> <mimeType?> <N> bytes]` stubs; resource/resource_link become
 blocks survive verbatim in `meta`; `isError:true` becomes `{ok:false}` with the
 folded text; envelope `error` becomes `{ok:false}`. Never throws.
 
-Names: `remoteName(server, tool) = "<server>.<tool>"`, lowercased, `[^a-z0-9_]`
+Names: `remoteName(server, tool) = "<server>_<tool>"`, lowercased, `[^a-z0-9_]`
 to `_`, validated with the existing `validateToolName()`. Never register bare.
 On collision with core, cross-server collision, or invalid-after-sanitize: skip
 that tool, log to stderr, keep the server alive. `source: "capability"` always.
@@ -70,9 +70,9 @@ time does projection plus name check. `notifications/tools/list_changed` trigger
 a re-list that adds or removes that server's tools only.
 
 Model-visible strings (all `ok:false`, never throw): timeout ->
-`"mcp <server>.<tool> timed out after <ms>ms (cancelled)"`; dead server ->
+`"mcp <server>_<tool> timed out after <ms>ms (cancelled)"`; dead server ->
 `"mcp <server> unavailable: <exit code|signal|spawn ENOENT>"`; protocol
-`-32601/-32602/-32603` -> `"mcp <server>.<tool> failed: <message>"`; tool
+`-32601/-32602/-32603` -> `"mcp <server>_<tool> failed: <message>"`; tool
 `isError:true` -> folded content as-is.
 
 ## Config (additive)
@@ -114,15 +114,15 @@ one-line `ConfigError`. `disabled:true` skips spawn silently.
 2. Transport plus lifecycle: spawn, line reader, id map, init to list with the
    version check and 10s timeouts. Check: init-against-fixture passes,
    `--bad-version` disconnects.
-3. Tool adapt plus registry: schema and outcome mapping, `<server>.<tool>`
+3. Tool adapt plus registry: schema and outcome mapping, `<server>_<tool>`
    registration with `source:"capability"`, re-list on change. Check: fake `add`
-   appears as `memory.add`, core `read` stays flat, a fake advertising `read`
+   appears as `memory_add`, core `read` stays flat, a fake advertising `read`
    is skipped bare.
 4. Call path plus isolation: 60s race, cancelled send, signal abort, crash to
    dead-stays-dead. Check: `--hang` gives `ok:false` timed out; killing the
    fixture mid-call gives `ok:false` unavailable and `ps` shows no child.
 5. Config plus wiring. Check: `--print-config` shows `"mcp":{"servers":{}}`;
-   a config with the fake server lists `memory.add` in `--dry-run`; SIGINT and
+   a config with the fake server lists `memory_add` in `--dry-run`; SIGINT and
    exit leave no orphan; typecheck, tests, and the name guard all green.
 
 ## Deliberately out

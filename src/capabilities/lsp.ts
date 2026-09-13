@@ -1144,7 +1144,7 @@ async function runDefinition(
     typeof line !== "number" ||
     typeof character !== "number"
   )
-    return { ok: false, output: "lsp.definition needs path, line, character" };
+    return { ok: false, output: "lsp_definition needs path, line, character" };
   const absPath = resolve(ctx.cwd, path);
   let server: string;
   let root: string;
@@ -1213,7 +1213,7 @@ async function runHover(
     typeof line !== "number" ||
     typeof character !== "number"
   )
-    return { ok: false, output: "lsp.hover needs path, line, character" };
+    return { ok: false, output: "lsp_hover needs path, line, character" };
   const absPath = resolve(ctx.cwd, path);
   let server: string;
   let root: string;
@@ -1278,7 +1278,7 @@ async function runDiagnostics(
 ): Promise<ToolOutcome> {
   const path = args.path;
   if (typeof path !== "string")
-    return { ok: false, output: "lsp.diagnostics needs path" };
+    return { ok: false, output: "lsp_diagnostics needs path" };
   const minRank =
     typeof args.severity === "string" ? severityRank(args.severity) : 4;
   const absPath = resolve(ctx.cwd, path);
@@ -1328,7 +1328,7 @@ async function runDiagnostics(
       return unavailable(server, err.message);
     return {
       ok: false,
-      output: `lsp ${server}.diagnostics failed: ${err instanceof Error ? err.message : String(err)}`,
+      output: `lsp ${server} diagnostics failed: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }
@@ -1486,7 +1486,7 @@ export async function startLspServers(
     sweeper: null,
   };
   registry.register({
-    name: "lsp.diagnostics",
+    name: "lsp_diagnostics",
     description: "Pull cached diagnostics for one file (explicit pull only)",
     parameters: {
       type: "object",
@@ -1504,7 +1504,7 @@ export async function startLspServers(
     run: (args, ctx) => runDiagnostics(mgr, args, ctx),
   });
   registry.register({
-    name: "lsp.diagnostics_all",
+    name: "lsp_diagnostics_all",
     description: "Pull cached diagnostics grouped by file",
     parameters: {
       type: "object",
@@ -1521,7 +1521,7 @@ export async function startLspServers(
     run: (args, ctx) => runDiagnosticsAll(mgr, args, ctx),
   });
   registry.register({
-    name: "lsp.definition",
+    name: "lsp_definition",
     description: "Jump to definition (1-based line and character)",
     parameters: {
       type: "object",
@@ -1536,7 +1536,7 @@ export async function startLspServers(
     run: (args, ctx) => runDefinition(mgr, args, ctx),
   });
   registry.register({
-    name: "lsp.hover",
+    name: "lsp_hover",
     description: "Hover information (1-based line and character)",
     parameters: {
       type: "object",
@@ -1567,10 +1567,10 @@ export async function stopLspServers(mgr: LspManager): Promise<void> {
   mgr.clients.clear();
   await Promise.all(clients.map((cl) => shutdownClient(mgr, cl)));
   for (const name of [
-    "lsp.diagnostics",
-    "lsp.diagnostics_all",
-    "lsp.definition",
-    "lsp.hover",
+    "lsp_diagnostics",
+    "lsp_diagnostics_all",
+    "lsp_definition",
+    "lsp_hover",
   ])
     mgr.registry.unregister(name);
 }

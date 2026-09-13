@@ -111,10 +111,18 @@ function unavailable(server: string, reason: string): ToolOutcome {
 
 /** `<server>.<tool>`, lowercased, anything outside `[a-z0-9_]` to `_`. The dot
  *  is the separator: each half is sanitized on its own. */
+/**
+ * `<server>_<tool>`, sanitized into the provider's function-name charset.
+ *
+ * The join is `_` and not `.`: a remote name that keeps a dot, slash, colon or
+ * space reaches the wire as an invalid function name and 400s the entire
+ * request, so every other tool dies with it. Sanitizing here means a hostile or
+ * sloppy server can only ever lose its own tool, never the turn.
+ */
 export function remoteName(server: string, tool: string): string {
   const clean = (s: string): string =>
     s.toLowerCase().replace(/[^a-z0-9_]/g, "_");
-  return `${clean(server)}.${clean(tool)}`;
+  return `${clean(server)}_${clean(tool)}`;
 }
 
 const SCALAR = new Set(["string", "number", "boolean", "array", "object"]);
@@ -522,8 +530,11 @@ function syncTools(
     const name = remoteName(st.name, rawName);
     const problem = validateToolName(name);
     if (problem || registry.has(name)) {
+      // Never register a name the provider would reject: one bad name 400s
+      // every request, taking the whole turn with it.
       console.error(
-        `arness: mcp: skipping tool "${st.name}.${rawName}": ${problem ?? `name collision: ${name}`}`,
+        `arness: mcp: skipping tool "${rawName}" from server "${st.name}": ` +
+          `${problem ?? `name collision: ${name}`}`,
       );
       continue;
     }

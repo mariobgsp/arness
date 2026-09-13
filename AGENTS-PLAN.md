@@ -78,7 +78,7 @@ path must copy the MCP shutdown ladder. Accounting flows into the existing
   `{summary,findings[],files[],followUps[]}` quoted as untrusted, with meta
   carrying role, depth, tokens, and milliseconds.
 - Names are bare (`web_search`, `web_fetch`, `task`) — capability-owned, unlike
-  `mcp.<server>.<tool>`. A collision with core skips with a stderr log and
+  `mcp_<server>_<tool>`. A collision with core skips with a stderr log and
   keeps the capability alive, per the MCP rule.
 
 ## Config (verbatim shape)

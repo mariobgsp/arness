@@ -44,11 +44,23 @@ export interface Tool {
 
 export class ToolError extends Error {}
 
-/** Namespace rule: lowercase words, `.` groups capabilities (`memory.add`). */
+/**
+ * Namespace rule: `_` groups capabilities (`lsp_diagnostics`).
+ *
+ * The separator is `_` and not `.` because a tool name is transmitted as a
+ * provider function name, and providers constrain those to `[a-zA-Z0-9_-]`.
+ * A dot passes every local check — fixtures accept it, `--dry-run` never sends
+ * a request — and then 400s the WHOLE turn at the wire, naming one tool and
+ * killing every other tool in the same request. Rejecting it here turns that
+ * silent, ship-blocking wire failure into one loud error at registration.
+ */
 export function validateToolName(name: string): string | null {
   if (name === "") return "tool name is empty";
-  if (!/^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$/.test(name)) {
-    return `invalid tool name "${name}": lowercase letters, digits, _ and . only`;
+  if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) {
+    return (
+      `invalid tool name "${name}": letters, digits, _ and - only, starting ` +
+      `with a letter (provider function-name charset; a dot is not usable)`
+    );
   }
   return null;
 }

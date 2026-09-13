@@ -124,9 +124,9 @@ test("lifecycle order: initialize -> initialized -> tools/list, then call", asyn
     registry,
   );
   try {
-    assert.ok(registry.has("memory.add"));
+    assert.ok(registry.has("memory_add"));
     const outcome = await registry.run(
-      "memory.add",
+      "memory_add",
       { a: 2, b: 3 },
       { cwd: dir },
     );
@@ -150,8 +150,8 @@ test("version check: a bad protocolVersion disconnects, registers nothing", asyn
   try {
     assert.equal(mgr.servers[0]?.dead !== null, true);
     assert.match(mgr.servers[0]?.dead ?? "", /protocol version mismatch/);
-    assert.equal(registry.has("memory.add"), false);
-    const outcome = await registry.run("memory.add", {}, { cwd: "/" });
+    assert.equal(registry.has("memory_add"), false);
+    const outcome = await registry.run("memory_add", {}, { cwd: "/" });
     assert.equal(outcome.ok, false); // unknown tool, never threw
   } finally {
     await stopMcpServers(mgr);
@@ -165,12 +165,12 @@ test("namespacing: server-dot-tool with source capability, core read stays flat"
   const before = registry.get("read");
   const mgr = await start(registry);
   try {
-    assert.ok(registry.has("memory.add"));
-    assert.ok(registry.has("memory.read")); // namespaced, not bare
+    assert.ok(registry.has("memory_add"));
+    assert.ok(registry.has("memory_read")); // namespaced, not bare
     assert.equal(registry.get("read"), before); // core tool untouched
     assert.equal(registry.has("add"), false); // never registered bare
-    assert.equal(registry.get("memory.add")?.source, "capability");
-    const out = await registry.run("memory.read", { path: "x" }, { cwd: "/" });
+    assert.equal(registry.get("memory_add")?.source, "capability");
+    const out = await registry.run("memory_read", { path: "x" }, { cwd: "/" });
     assert.equal(out.ok, true);
     assert.equal(out.output, "fake:x");
   } finally {
@@ -179,8 +179,8 @@ test("namespacing: server-dot-tool with source capability, core read stays flat"
 });
 
 test("remoteName sanitizes and lowercases", () => {
-  assert.equal(remoteName("memory", "add"), "memory.add");
-  assert.equal(remoteName("My-Server", "Do.It!"), "my_server.do_it_");
+  assert.equal(remoteName("memory", "add"), "memory_add");
+  assert.equal(remoteName("My-Server", "Do.It!"), "my_server_do_it_");
 });
 
 test("schema projection: scalars kept, exotic shapes coerced, never throws", () => {
@@ -258,13 +258,13 @@ test("timeout races the response: ok:false wording + cancelled, session alive", 
   );
   try {
     const outcome = await registry.run(
-      "memory.add",
+      "memory_add",
       { a: 1, b: 2 },
       { cwd: "/" },
     );
     assert.deepEqual(outcome, {
       ok: false,
-      output: "mcp memory.add timed out after 200ms (cancelled)",
+      output: "mcp memory_add timed out after 200ms (cancelled)",
     });
     // The cancel must actually be sent, naming the timed-out request — gutting
     // sendCancelled used to leave this test green. The fixture logs the method
@@ -293,14 +293,14 @@ test("late responses are ignored by id and cannot resolve a later call", async (
   const mgr = await start(registry, ["--late"], 150);
   try {
     const first = await registry.run(
-      "memory.add",
+      "memory_add",
       { a: 1, b: 1 },
       { cwd: "/" },
     );
     assert.equal(first.ok, false); // timed out; the 400ms reply is still in flight
     await new Promise((r) => setTimeout(r, 600)); // let the late reply land
     const second = await registry.run(
-      "memory.add",
+      "memory_add",
       { a: 2, b: 3 },
       { cwd: "/" },
     );
@@ -331,7 +331,7 @@ test("abort signal cancels fast with an abort message, not a timeout", async () 
     const controller = new AbortController();
     const started = Date.now();
     const pending = registry.run(
-      "memory.add",
+      "memory_add",
       { a: 1, b: 1 },
       { cwd: "/", signal: controller.signal },
     );
@@ -339,7 +339,7 @@ test("abort signal cancels fast with an abort message, not a timeout", async () 
     const outcome = await pending;
     const elapsed = Date.now() - started;
     assert.equal(outcome.ok, false);
-    assert.equal(outcome.output, "mcp memory.add aborted");
+    assert.equal(outcome.output, "mcp memory_add aborted");
     assert.ok(elapsed < 2_000, `abort must be instant, took ${elapsed}ms`);
     const logged = await waitForLog(log, (t) =>
       t.split("\n").some((l) => l.startsWith("cancelled-request:")),
@@ -359,14 +359,14 @@ test("crash mid-call: ok:false unavailable, dead stays dead, no orphan", async (
   const pid = mgr.servers[0]?.child?.pid;
   try {
     const outcome = await registry.run(
-      "memory.add",
+      "memory_add",
       { a: 1, b: 2 },
       { cwd: "/" },
     );
     assert.equal(outcome.ok, false);
     assert.match(outcome.output, /^mcp memory unavailable: exit code 1$/);
     const again = await registry.run(
-      "memory.add",
+      "memory_add",
       { a: 1, b: 2 },
       { cwd: "/" },
     );
@@ -383,7 +383,7 @@ test("killing the child mid-call gives unavailable and leaves no child", async (
   const pid = mgr.servers[0]?.child?.pid;
   assert.equal(childAlive(pid), true);
   try {
-    const pending = registry.run("memory.add", { a: 1, b: 2 }, { cwd: "/" });
+    const pending = registry.run("memory_add", { a: 1, b: 2 }, { cwd: "/" });
     await new Promise((r) => setTimeout(r, 100));
     mgr.servers[0]?.child?.kill("SIGKILL");
     const outcome = await pending;
@@ -403,7 +403,7 @@ test("oversized lines drop and count: 3 strikes kills, tools stubbed", async () 
     // (init, list...): strikes accumulate, the server dies on protocol errors
     assert.equal(mgr.servers[0]?.dead !== null, true);
     const outcome = await registry.run(
-      "memory.add",
+      "memory_add",
       { a: 1, b: 1 },
       { cwd: "/" },
     );
@@ -418,7 +418,7 @@ test("pending cap: the 33rd in-flight call fails fast, never throws", async () =
   const mgr = await start(registry, ["--hang"], 10_000);
   try {
     const calls = Array.from({ length: 33 }, () =>
-      registry.run("memory.add", { a: 1, b: 1 }, { cwd: "/" }),
+      registry.run("memory_add", { a: 1, b: 1 }, { cwd: "/" }),
     );
     const last = await calls[32]; // 33rd send is synchronous: fails fast
     assert.equal(last?.ok, false);
@@ -463,7 +463,7 @@ test("disabled servers never spawn", async () => {
   );
   try {
     assert.equal(mgr.servers.length, 0);
-    assert.equal(registry.has("memory.add"), false);
+    assert.equal(registry.has("memory_add"), false);
   } finally {
     await stopMcpServers(mgr);
   }
@@ -473,7 +473,7 @@ test("stop works on an already-dead server and leaves no child", async () => {
   const registry = new ToolRegistry();
   const mgr = await start(registry, ["--crash"]);
   const pid = mgr.servers[0]?.child?.pid;
-  await registry.run("memory.add", { a: 1, b: 1 }, { cwd: "/" });
+  await registry.run("memory_add", { a: 1, b: 1 }, { cwd: "/" });
   await stopMcpServers(mgr);
   await stopMcpServers(mgr); // idempotent
   assert.equal(childAlive(pid), false);
