@@ -63,7 +63,11 @@ function configReader(config: ArnessConfig, owner: string): ConfigReader {
   const prefix = `${owner}.`;
   return {
     get(key: string): ConfigValue {
-      if (key !== owner && !key.startsWith(prefix) && !SAFE_CONFIG_KEYS.has(key))
+      if (
+        key !== owner &&
+        !key.startsWith(prefix) &&
+        !SAFE_CONFIG_KEYS.has(key)
+      )
         return undefined;
       const parts = key.split(".");
       let cur: ConfigValue = root;

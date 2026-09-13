@@ -177,7 +177,8 @@ export async function runLocal(
       if (!deps.readSkill) throw new CommandError("/skill: no skills loaded");
       const name = cmd.args[0];
       const body = await deps.readSkill(name);
-      if (body === null) throw new CommandError(`/skill: unknown skill ${name}`);
+      if (body === null)
+        throw new CommandError(`/skill: unknown skill ${name}`);
       return { output: body, quit: false };
     }
     default: {

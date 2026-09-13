@@ -107,9 +107,7 @@ async function loadSkillsDir(
   } catch {
     return; // missing root: the other roots cover it, never fatal
   }
-  const names = entries
-    .map((e) => e.name)
-    .sort((a, b) => (a < b ? -1 : 1));
+  const names = entries.map((e) => e.name).sort((a, b) => (a < b ? -1 : 1));
   for (const name of names) {
     const entry = entries.find((e) => e.name === name);
     if (!entry?.isDirectory()) continue;

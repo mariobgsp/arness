@@ -184,7 +184,12 @@ test("hook payloads carry exactly the documented shapes", async () => {
   });
   const bus = new HookBus();
   const seen: Record<string, unknown[]> = {};
-  for (const name of ["turn_start", "before_tool", "after_tool", "turn_end"] as const) {
+  for (const name of [
+    "turn_start",
+    "before_tool",
+    "after_tool",
+    "turn_end",
+  ] as const) {
     bus.add("contract", name, (payload: unknown) => {
       seen[name] = [...(seen[name] ?? []), payload];
     });
@@ -207,9 +212,7 @@ test("hook payloads carry exactly the documented shapes", async () => {
           return {
             content: "done",
             reasoning: "",
-            toolCalls: [
-              { id: "c1", name: "probe", args: "{}" },
-            ],
+            toolCalls: [{ id: "c1", name: "probe", args: "{}" }],
             usage: null,
             stopReason: "stop",
             model: null,

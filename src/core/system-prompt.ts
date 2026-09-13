@@ -47,7 +47,10 @@ export async function loadPrompts(dir: string): Promise<Map<string, string>> {
   for (const file of entries.sort()) {
     if (!file.endsWith(".md")) continue;
     try {
-      out.set(file.replace(/\.md$/, ""), await readFile(join(dir, file), "utf8"));
+      out.set(
+        file.replace(/\.md$/, ""),
+        await readFile(join(dir, file), "utf8"),
+      );
     } catch {
       // unreadable prompt: skipped, never fatal
     }

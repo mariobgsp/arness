@@ -99,7 +99,9 @@ test("index caps entries and chars with an overflow line, never bodies", async (
   // index accounts for every entry (nothing silently dropped).
   const shown = index
     .split("\n")
-    .filter((line) => line.startsWith("- ") && !line.startsWith("- ...")).length;
+    .filter(
+      (line) => line.startsWith("- ") && !line.startsWith("- ..."),
+    ).length;
   const overflow = /- \.\.\. \(\+(\d+) more, read SKILL\.md\)/.exec(index);
   assert.ok(shown < total, "the cap binds: some entries overflow");
   assert.ok(overflow, "an overflowing index carries the remainder line");
@@ -123,7 +125,10 @@ test("index caps entries and chars with an overflow line, never bodies", async (
     ]),
     { maxEntries: 40, maxChars: 4000 },
   );
-  assert.ok(!fits.includes("more, read SKILL.md"), "no overflow line when nothing overflows");
+  assert.ok(
+    !fits.includes("more, read SKILL.md"),
+    "no overflow line when nothing overflows",
+  );
 });
 
 test("index sorts alpha and fits a tiny char budget", () => {

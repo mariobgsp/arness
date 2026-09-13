@@ -85,7 +85,10 @@ describe("todo state machine", () => {
     assert.match(done.error ?? "", /cannot complete 2: blocked by 1/);
     // Completing the blocker unblocks the dependent.
     state = updateItem(state, { id: 1, status: "completed" }).state;
-    assert.equal(updateItem(state, { id: 2, status: "in_progress" }).error, undefined);
+    assert.equal(
+      updateItem(state, { id: 2, status: "in_progress" }).error,
+      undefined,
+    );
   });
 
   it("rejects self-blocking, unknown ids, and unknown statuses", () => {
@@ -131,10 +134,28 @@ describe("todo restore", () => {
 
   it("takes the newest snapshot and ignores unrelated notes", () => {
     const events = [
-      { kind: "note", data: { kind: "todo", snapshot: { items: [{ id: 1, subject: "old", status: "pending" }], nextId: 2 } } },
+      {
+        kind: "note",
+        data: {
+          kind: "todo",
+          snapshot: {
+            items: [{ id: 1, subject: "old", status: "pending" }],
+            nextId: 2,
+          },
+        },
+      },
       { kind: "note", data: { kind: "other", snapshot: { items: [] } } },
       { kind: "user_message", data: { text: "hi" } },
-      { kind: "note", data: { kind: "todo", snapshot: { items: [{ id: 1, subject: "new", status: "completed" }], nextId: 2 } } },
+      {
+        kind: "note",
+        data: {
+          kind: "todo",
+          snapshot: {
+            items: [{ id: 1, subject: "new", status: "completed" }],
+            nextId: 2,
+          },
+        },
+      },
     ];
     const state = restoreTodo(events);
     assert.equal(state.items[0]?.subject, "new");
@@ -144,7 +165,10 @@ describe("todo restore", () => {
   it("survives a torn or foreign snapshot instead of throwing", () => {
     const events = [
       { kind: "note", data: { kind: "todo", snapshot: "not an object" } },
-      { kind: "note", data: { kind: "todo", snapshot: { items: [null, 3, { id: 4 }] } } },
+      {
+        kind: "note",
+        data: { kind: "todo", snapshot: { items: [null, 3, { id: 4 }] } },
+      },
     ];
     const state = restoreTodo(events);
     assert.equal(state.items.length, 1);
@@ -159,7 +183,10 @@ describe("todo capability over a real session", () => {
     const session = await scratchSession();
     const registry = new ToolRegistry();
     const manager = startTodoCapability(session, registry);
-    const names = registry.specs().map((t) => t.name).sort();
+    const names = registry
+      .specs()
+      .map((t) => t.name)
+      .sort();
     assert.deepEqual(names, [
       "todo_add",
       "todo_clear",
@@ -177,12 +204,18 @@ describe("todo capability over a real session", () => {
     const session = await scratchSession();
     const registry = new ToolRegistry();
     const manager = startTodoCapability(session, registry);
-    await registry.get("todo_add")?.run({ subject: "port skills" }, { cwd: "/tmp" });
-    await registry.get("todo_add")?.run({ subject: "build memory" }, { cwd: "/tmp" });
-    await registry.get("todo_update")?.run(
-      { id: 1, status: "in_progress", activeForm: "porting skills" },
-      { cwd: "/tmp" },
-    );
+    await registry
+      .get("todo_add")
+      ?.run({ subject: "port skills" }, { cwd: "/tmp" });
+    await registry
+      .get("todo_add")
+      ?.run({ subject: "build memory" }, { cwd: "/tmp" });
+    await registry
+      .get("todo_update")
+      ?.run(
+        { id: 1, status: "in_progress", activeForm: "porting skills" },
+        { cwd: "/tmp" },
+      );
     manager.stop();
 
     // A second capability over the same session sees the same list: that is the
@@ -192,7 +225,10 @@ describe("todo capability over a real session", () => {
     const listed = await reopened.get("todo_list")?.run({}, { cwd: "/tmp" });
     assert.equal(listed?.ok, true);
     assert.match(listed?.output ?? "", /todo 0\/2 completed/);
-    assert.match(listed?.output ?? "", /\[~\] 1\. port skills \(doing: porting skills\)/);
+    assert.match(
+      listed?.output ?? "",
+      /\[~\] 1\. port skills \(doing: porting skills\)/,
+    );
     assert.match(listed?.output ?? "", /next: 2\. build memory/);
   });
 
@@ -201,15 +237,21 @@ describe("todo capability over a real session", () => {
     const registry = new ToolRegistry();
     startTodoCapability(session, registry);
     await registry.get("todo_add")?.run({ subject: "a" }, { cwd: "/tmp" });
-    const bad = await registry.get("todo_update")?.run(
-      { id: 1, status: "completed", addBlockedBy: undefined, removeBlockedBy: undefined },
-      { cwd: "/tmp" },
-    );
+    const bad = await registry
+      .get("todo_update")
+      ?.run(
+        {
+          id: 1,
+          status: "completed",
+          addBlockedBy: undefined,
+          removeBlockedBy: undefined,
+        },
+        { cwd: "/tmp" },
+      );
     assert.equal(bad?.ok, true, "a valid transition still succeeds");
-    const refused = await registry.get("todo_update")?.run(
-      { id: 42, status: "completed" },
-      { cwd: "/tmp" },
-    );
+    const refused = await registry
+      .get("todo_update")
+      ?.run({ id: 42, status: "completed" }, { cwd: "/tmp" });
     assert.equal(refused?.ok, false);
     assert.match(refused?.output ?? "", /todo failed: no todo with id 42/);
   });
