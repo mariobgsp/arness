@@ -35,6 +35,7 @@ import {
   startAgentCapability,
   stopAgentCapability,
 } from "./capabilities/agents.ts";
+import { startTodoCapability } from "./capabilities/todo.ts";
 import { bashTool } from "./tools/bash.ts";
 import { editTool, readTool, writeTool } from "./tools/fs.ts";
 import { ToolRegistry } from "./tools/registry.ts";
@@ -322,6 +323,9 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
   let search: Awaited<ReturnType<typeof startSearchCapability>> | undefined;
   let agents: Awaited<ReturnType<typeof startAgentCapability>> | undefined;
   let extForTui: ExtSystem | null | undefined;
+  // Core, not an extension, so it starts outside the try: the todo list is a
+  // session-level facility and a failing MCP server must not take it down.
+  const todo = startTodoCapability(session, registry);
   try {
     mcp = await startMcpServers(cfg.mcp, registry);
     lsp = await startLspServers(cfg.lsp, registry);
@@ -375,6 +379,7 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
     if (search !== undefined) await stopSearchCapability(search);
     if (lsp !== undefined) await stopLspServers(lsp);
     if (mcp !== undefined) await stopMcpServers(mcp);
+    todo.stop();
   }
 }
 
@@ -395,6 +400,9 @@ async function runPrint(
     cwd: cfg.cwd,
   });
   const registry = buildRegistry();
+  // Print mode runs one turn then exits, so the manager is not tracked for
+  // cleanup the way the interactive path's capabilities are.
+  startTodoCapability(session, registry);
   const mcp = await startMcpServers(cfg.mcp, registry);
   const lsp = await startLspServers(cfg.lsp, registry);
   const provider = createOpenAIProvider({
