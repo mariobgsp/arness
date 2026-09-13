@@ -131,18 +131,27 @@ test("write and edit replace the file atomically, with no temp residue", async (
   assert.equal(await readFile(join(dir, "b.txt"), "utf8"), "fourth\n");
 });
 
-test("read: one multi-byte line past the byte cap is sliced by BYTES", async () => {
+test("read: one multi-byte line past the byte cap is sliced by BYTES, at a char boundary", async () => {
   const ctx = await scratch();
   const big = join(ctx.cwd, "oneline.log");
-  // 3M four-byte characters = ~12 MB, one line, no newline.
-  await writeFile(big, "😀".repeat(3 * 1024 * 1024));
+  // THREE-byte characters, one line, no newline. The cap (8 MiB) is not a multiple
+  // of 3, so a naive byte slice lands mid-character and emits U+FFFD into content
+  // the model reads. The previous version of this test used a 4-byte emoji, which
+  // divides the cap exactly — calibrated to miss the bug it was written for.
+  await writeFile(big, "€".repeat(3 * 1024 * 1024)); // ~9 MB
   assert.ok((await stat(big)).size > 8 * 1024 * 1024);
 
   const r = await readTool().run({ path: "oneline.log", limit: 5 }, ctx);
   assert.equal(r.ok, true);
   assert.equal(r.meta?.truncated, true);
-  // A char-count slice would return ~32 MB here; the window is byte-bounded.
-  const bytes = Buffer.byteLength(String(r.output));
+  const text = String(r.output);
+  assert.equal(
+    text.includes("\uFFFD"),
+    false,
+    "the slice must not emit a replacement character",
+  );
+  // A char-count slice would return ~24 MB here; the window is byte-bounded.
+  const bytes = Buffer.byteLength(text);
   assert.ok(
     bytes <= 8 * 1024 * 1024 + 1024,
     `window must stay inside the byte cap, got ${bytes}`,
@@ -153,13 +162,16 @@ test("edit preserves a mode that umask would strip", async () => {
   const ctx = await scratch();
   await writeTool().run({ path: "mode.txt", content: "x\n" }, ctx);
   const target = join(ctx.cwd, "mode.txt");
-  await chmod(target, 0o604); // 604 is untouched by umask 022, so it discriminates
+  // 0664 is the discriminating case: umask 022 masks it to 0644, so this fails
+  // unless writeAtomic chmods after the write. (0600 and 0604 survive umask
+  // untouched — the earlier version asserted 0604 and could not fail.)
+  await chmod(target, 0o664);
   const edited = await editTool().run(
     { path: "mode.txt", old: "x", new: "y" },
     ctx,
   );
   assert.equal(edited.ok, true);
-  assert.equal((await stat(target)).mode & 0o777, 0o604);
+  assert.equal((await stat(target)).mode & 0o777, 0o664);
 });
 
 test("read: a file past the byte cap is sliced by streaming, not loaded whole", async () => {

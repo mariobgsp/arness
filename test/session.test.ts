@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSession, readTail, ROOT_BRANCH } from "../src/core/session.ts";
@@ -205,6 +205,44 @@ test("a second tear does not erase the first salvage", async () => {
     '{"id":"aaaa0001","seq":6,"kind":"no\n{"id":"aaaa0002","seq":7,"kind":"no\n',
     "each tear is salvaged exactly once, in order, one per line",
   );
+});
+
+test("repair is idempotent and never extends the file past EOF", async () => {
+  // Covers the byte-accurate cut. With a string-derived offset this fragment is
+  // mis-measured (invalid UTF-8 re-encodes longer), so the cut overshoots and a
+  // past-EOF `truncate` NUL-extends the file. Mutation-tested: reverting the byte
+  // cut left this suite green before this test existed.
+  const { session } = await fiveEvents();
+  const fragment = Buffer.concat([
+    Buffer.from("é😀"),
+    Buffer.from([0xff, 0xfe, 0x7b]), // invalid UTF-8, then an unbalanced brace
+  ]);
+  await appendFile(session.path, fragment);
+  const before = (await stat(session.path)).size;
+
+  await openSession({ path: session.path, cwd: "/work" });
+  const afterFirst = (await stat(session.path)).size;
+  await openSession({ path: session.path, cwd: "/work" });
+  const afterSecond = (await stat(session.path)).size;
+
+  assert.ok(afterFirst < before, "the torn fragment was removed");
+  assert.equal(afterSecond, afterFirst, "a second repair changes nothing");
+  const raw = await readFile(session.path);
+  assert.equal(raw.includes(0x00), false, "the file was never NUL-extended");
+  assert.equal(raw[raw.length - 1], 0x0a, "it ends on a line boundary");
+});
+
+test("a newline-less line that parses but is NOT an event is salvaged, not kept", async () => {
+  // Covers delegating to the reader's own isEvent. A weaker local predicate (id +
+  // kind only) would keep this line and append a newline, leaving a line on disk
+  // that looks committed and that readEvents then silently skips, forever.
+  const { session } = await fiveEvents();
+  await appendFile(session.path, '{"id":"x","kind":"note"}');
+
+  const reopened = await openSession({ path: session.path, cwd: "/work" });
+  assert.equal(reopened.events.length, 5, "it is not an event");
+  const raw = await readFile(session.path, "utf8");
+  assert.equal(raw.includes('"id":"x"'), false, "and it is not left in the log");
 });
 
 test("a torn final line moves to a .bak before the next append", async () => {

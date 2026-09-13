@@ -361,6 +361,49 @@ test("a stream with no terminator fails the turn and stubs its calls", async () 
   assert.match(String(result?.data.output), /without a terminator/);
 });
 
+test("a failing tool_call append does not stub calls that were never declared", async () => {
+  // The mirror of the dangling-call bug: a `tool_result` for an id the assistant
+  // message never declared makes the request invalid too, so a partially-applied
+  // batch must stub only what actually landed on the log.
+  const calls: WireToolCall[] = [1, 2, 3].map((n) => ({
+    id: `call_${n}`,
+    name: "probe",
+    args: `{"n":${n}}`,
+  }));
+  const h = await harness([{ toolCalls: calls }]);
+  let appends = 0;
+  const session = new Proxy(h.session, {
+    get(target, prop) {
+      if (prop === "appendEvent") {
+        return async (kind: string, data: Record<string, unknown>) => {
+          if (kind === "tool_call") {
+            appends += 1;
+            if (appends === 2) throw new Error("disk full");
+          }
+          return target.appendEvent(kind as never, data);
+        };
+      }
+      // Bind to the target. Methods invoked through the proxy would run with
+      // `this` = proxy, and the class's `#private` fields reject any receiver
+      // that is not a real instance.
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as unknown as typeof h.session;
+
+  await runTurn({ ...h.deps, session }, "partial batch").catch(() => undefined);
+
+  const ids = h.session
+    .eventsOf()
+    .filter((e) => e.kind === "tool_result")
+    .map((e) => String(e.data.callId));
+  assert.deepEqual(
+    ids,
+    ["call_1"],
+    "only the call whose tool_call landed may have a result",
+  );
+});
+
 test("a throwing emit subscriber cannot leave a dangling tool_call", async () => {
   // The reviewer's point: the previous abort test passes even without the
   // `finally`, because it aborts inside the tool. This one throws from a

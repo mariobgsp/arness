@@ -364,7 +364,8 @@ async function repairTornTail(path: string): Promise<void> {
   // string overshoots into the torn region — and `truncate` past EOF extends the
   // file with NULs.
   const cut = buf.lastIndexOf(0x0a) + 1;
-  const tail = buf.subarray(cut).toString("utf8");
+  const tailBytes = buf.subarray(cut);
+  const tail = tailBytes.toString("utf8");
 
   if (isCompleteEventLine(tail)) {
     await appendFile(path, "\n", { mode: 0o600 });
@@ -372,11 +373,19 @@ async function repairTornTail(path: string): Promise<void> {
   }
 
   // Appended, never overwritten: a second tear must not erase the first salvage.
-  await appendFile(`${path}.bak`, `${tail}\n`, { mode: 0o600 });
+  // Appended as BYTES: the decode above turns invalid sequences into U+FFFD, so a
+  // string payload would not be the bytes that were actually on disk.
+  await appendFile(
+    `${path}.bak`,
+    Buffer.concat([tailBytes, Buffer.from("\n")]),
+    { mode: 0o600 },
+  );
 
-  // That snapshot is stale across the awaits above. Single-writer is the supported
-  // model, but truncating to a stale offset would silently delete an event a second
-  // writer committed meanwhile, so re-check the size first.
+  // That snapshot is stale across the awaits above. This guard NARROWS the window
+  // in which a second writer's committed event could be cut away; it does not
+  // close it, because the check and the truncate are still two separate syscalls.
+  // A torn fragment left behind by a bail is cleaned up by the next append's
+  // `ensureTerminated`, so the state stays recoverable.
   const size = await stat(path)
     .then((s) => s.size)
     .catch(() => -1);

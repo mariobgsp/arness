@@ -74,13 +74,18 @@ async function readLineWindow(
       if (bytes + size > MAX_READ_BYTES && lines.length > 0)
         return { lines, total: null };
       bytes += size;
-      // Slice by BYTES, not chars: a char-count slice can be several times the byte
-      // budget, and it can split a surrogate pair.
-      lines.push(
-        size > MAX_READ_BYTES
-          ? Buffer.from(line).subarray(0, MAX_READ_BYTES).toString("utf8")
-          : line,
-      );
+      // Slice by BYTES, then back off to a character boundary: cutting a buffer
+      // mid-sequence decodes to U+FFFD, which the model can then copy back into an
+      // edit and write corruption into the real file.
+      if (size > MAX_READ_BYTES) {
+        const raw = Buffer.from(line);
+        let end = MAX_READ_BYTES;
+        // 10xxxxxx marks a continuation byte, so its sequence began before `end`.
+        while (end > 0 && ((raw[end] ?? 0) & 0xc0) === 0x80) end -= 1;
+        lines.push(raw.subarray(0, end).toString("utf8"));
+      } else {
+        lines.push(line);
+      }
       if (lines.length >= limit || bytes >= MAX_READ_BYTES)
         return { lines, total: null }; // no full scan
     }

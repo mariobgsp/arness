@@ -216,21 +216,23 @@ export async function runTurn(
       const calls = streamed.toolCalls;
       toolCalls += calls.length;
 
-      // Every declared call gets exactly one result, even if this block throws.
-      // A dangling `tool_call` id cannot be satisfied by any later request on an
-      // append-only branch, so the branch would be unusable forever — hence the
-      // `finally`. The batch append of the calls themselves is INSIDE the `try`:
-      // outside it, a failure partway through would leave earlier `tool_call`
-      // entries durable with no result, which is the exact state this prevents.
+      // Every call that was DECLARED gets exactly one result, even if this block
+      // throws. Both halves matter and they are not the same set: a dangling
+      // `tool_call` cannot be satisfied by any later request, and a `tool_result`
+      // for an id the assistant message never declared makes the request invalid
+      // too. So track what actually landed on the log, not what we intended.
+      const declared = new Set<WireToolCall>();
       const ran = new Set<WireToolCall>();
       let bodyFailed = false;
       try {
-        for (const call of calls)
+        for (const call of calls) {
           await deps.session.appendEvent("tool_call", {
             callId: call.id,
             name: call.name,
             args: call.args,
           });
+          declared.add(call);
+        }
         for (const call of calls) {
           if (deps.signal?.aborted || truncated) break;
           emit({ type: "tool_call", call });
@@ -257,11 +259,11 @@ export async function runTurn(
         bodyFailed = true;
         throw err;
       } finally {
-        // A failing stub append must not replace the error that got us here: the
-        // body's failure is the one the caller needs to see.
+        let stubFailure: unknown;
         try {
           for (const call of calls) {
-            if (ran.has(call)) continue;
+            // Only declared-and-unrun calls may be stubbed.
+            if (!declared.has(call) || ran.has(call)) continue;
             await deps.session.appendEvent("tool_result", {
               callId: call.id,
               name: call.name,
@@ -271,8 +273,22 @@ export async function runTurn(
                 : "not executed: turn aborted",
             });
           }
-        } catch (stubErr) {
-          if (!bodyFailed) throw stubErr;
+        } catch (err) {
+          stubFailure = err;
+        }
+        if (stubFailure !== undefined) {
+          // A failed stub leaves a dangling call — the very state this block
+          // exists to prevent — so it must never be silent. The body's error, if
+          // there is one, still wins the throw.
+          try {
+            emit({
+              type: "error",
+              message: `tool_result stub failed: ${String(stubFailure)}`,
+            });
+          } catch {
+            // reporting is best-effort; it must not replace the real error
+          }
+          if (!bodyFailed) throw stubFailure;
         }
       }
 
