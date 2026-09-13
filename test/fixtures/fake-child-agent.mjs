@@ -12,6 +12,15 @@
 import { argv, stdin, stdout } from "node:process";
 
 const flags = new Set(argv.slice(2));
+
+// A killed run leaves nobody to signal us: the runner is gone, so the SIGKILL
+// that the timeout path relies on never arrives. Losing the original parent
+// (ppid changes on reparenting) means the process that owned this child is
+// gone, and nothing else will ever reap it.
+const parent = process.ppid;
+setInterval(() => {
+ if (process.ppid !== parent) process.exit(0);
+}, 250).unref();
 let buf = "";
 stdin.setEncoding("utf8");
 stdin.on("data", (chunk) => {

@@ -40,17 +40,33 @@ async function harness() {
   return { root, config, session, provider };
 }
 
+/** Pids of every fixture child this file has spawned, each mapped to a promise
+ *  that settles when the child is reaped ('close' fires only once the process
+ *  is gone). Gives a test the real completion signal instead of a guessed
+ *  delay, and lets the orphan check look at its own children only. */
+const spawnedChildren = new Map<number, Promise<void>>();
+
 /** Piped-JSON child double: writes the input to the fixture's stdin, reads one
  *  JSON line back. Aborts (task timeout or caller cancel) SIGKILLs the fixture,
- *  so a hanging child leaves no orphan. */
+ *  so a hanging child leaves no orphan. `onSpawn` reports the pid (or -1) as
+ *  soon as the child is started, which is also the moment the capability has
+ *  finished registering its own timeout timer. */
 function fixtureChild(
   modes: string[] = [],
+  onSpawn?: (pid: number) => void,
 ): (input: AgentChildInput) => Promise<string> {
   return (input) =>
     new Promise<string>((resolve, reject) => {
       const child = spawn(process.execPath, [fixture, ...modes], {
         stdio: ["pipe", "pipe", "ignore"],
       });
+      const pid = child.pid ?? -1;
+      if (pid > 0)
+        spawnedChildren.set(
+          pid,
+          new Promise<void>((reaped) => child.on("close", () => reaped())),
+        );
+      onSpawn?.(pid);
       let out = "";
       let settled = false;
       const done = (fn: () => void): void => {
@@ -94,12 +110,31 @@ function fixtureChild(
     });
 }
 
-async function orphans(): Promise<string> {
+/** Waits until `pid` is reaped — the completion signal the orphan assertion
+ *  actually depends on. Bounded, so a child that is never killed fails the test
+ *  with its pid instead of hanging the run. */
+async function reaped(pid: number, ms = 2000): Promise<boolean> {
+  const gone = spawnedChildren.get(pid);
+  if (!gone) return true;
+  return Promise.race([
+    gone.then(() => true),
+    new Promise<boolean>((r) => setTimeout(() => r(false), ms)),
+  ]);
+}
+
+/** `ps` lines for the given pids, and only those. Matching the fixture name
+ *  across the whole process table made this test fail on a fixture leaked by
+ *  any other process (a killed run, a concurrent suite) — and even on a shell
+ *  whose command line merely spelled the fixture path. Whether a child this run
+ *  started survived is a question about its own pids. */
+async function orphans(...pids: number[]): Promise<string> {
+  const want = new Set(pids.filter((p) => p > 0));
+  if (want.size === 0) return "";
   try {
-    const { stdout } = await execFileAsync("ps", ["-eo", "args"]);
+    const { stdout } = await execFileAsync("ps", ["-eo", "pid,args"]);
     return stdout
       .split("\n")
-      .filter((l) => l.includes("fake-child-agent") && !l.includes("grep"))
+      .filter((l) => want.has(Number(l.trim().split(/\s+/)[0])))
       .join("\n");
   } catch {
     return "";
@@ -164,12 +199,15 @@ test("a child calling task gets a hidden-tool error, never a spawn", async () =>
 test("--hang times out to ok:false with no orphan", async () => {
   const h = await harness();
   const registry = new ToolRegistry();
+  let pid = -1;
   const mgr = await startAgentCapability(h.config.agents, registry, {
     session: h.session,
     provider: h.provider,
     config: h.config,
     cwd: h.root,
-    runChild: fixtureChild(["--hang"]),
+    runChild: fixtureChild(["--hang"], (p) => {
+      pid = p;
+    }),
   });
   const out = await registry.run(
     "task",
@@ -179,8 +217,12 @@ test("--hang times out to ok:false with no orphan", async () => {
   assert.equal(out.ok, false);
   assert.match(out.output, /timed out after 500ms/);
   await stopAgentCapability(mgr);
-  await new Promise((r) => setTimeout(r, 200));
-  assert.equal(await orphans(), "");
+  assert.ok(pid > 0, "the hanging child was spawned");
+  assert.ok(
+    await reaped(pid),
+    `fixture child ${pid} is still alive after stop`,
+  );
+  assert.equal(await orphans(pid), "");
 });
 
 test("--big-output truncates with a flag", async () => {
@@ -336,12 +378,16 @@ test("task caps model timeoutMs instead of blocking for hours", async (t) => {
   try {
     const h = await harness();
     const registry = new ToolRegistry();
+    let markSpawned: () => void = () => {};
+    const spawned = new Promise<void>((resolve) => {
+      markSpawned = () => resolve();
+    });
     const mgr = await startAgentCapability(h.config.agents, registry, {
       session: h.session,
       provider: h.provider,
       config: h.config,
       cwd: h.root,
-      runChild: fixtureChild(["--hang"]),
+      runChild: fixtureChild(["--hang"], markSpawned),
     });
     try {
       const p = registry.run(
@@ -349,6 +395,13 @@ test("task caps model timeoutMs instead of blocking for hours", async (t) => {
         { description: "hang", prompt: "never reply", timeoutMs: 99999999 },
         { cwd: h.root },
       );
+      // The capability registers its timeout timer before it starts the child,
+      // so a started child means the mocked timer exists to be ticked. Ticking
+      // first spent all 40 ticks of mock time before the timer was registered
+      // (the role load is real I/O), so the abort never fired, `out` stayed
+      // null, and the child was never killed — a leaked fixture that then kept
+      // the run's event loop alive forever.
+      await spawned;
       let out = null;
       for (let i = 0; i < 40 && out === null; i++) {
         await new Promise((r) => setImmediate(r));
