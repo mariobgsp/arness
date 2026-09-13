@@ -639,32 +639,43 @@ test("pending cap: the 33rd in-flight call fails fast, never throws", async () =
     60_000,
   );
   try {
-    const calls = Array.from({ length: 33 }, () =>
+    const calls = Array.from({ length: 32 }, () =>
       registry.run(
         "lsp.definition",
         { path: file, line: 1, character: 1 },
         ctx(dir),
       ),
     );
-    const results = await Promise.all(
-      calls.map((c, i) =>
-        i === 32
-          ? c
-          : Promise.race([
-              c,
-              new Promise((r) => setTimeout(() => r("pending"), 500)),
-            ]),
-      ),
+    // The cap rejects the 33rd to ARRIVE, and arrival order is not start
+    // order: each call first awaits its own spawn/open work, so two adjacent
+    // calls can swap. Waiting until all 32 are registered makes the next call
+    // the 33rd arrival for real; asserting start order instead let a call slip
+    // past the cap and surface as a 10s nav timeout rather than fast failure.
+    await waitFor(
+      () => [...mgr.clients.values()][0]?.pending.size === 32,
+      10_000,
     );
-    const last = results[32] as { ok: boolean; output: string };
-    assert.equal(last?.ok, false);
-    assert.match(last?.output ?? "", /overloaded/);
+    const last = await registry.run(
+      "lsp.definition",
+      { path: file, line: 1, character: 1 },
+      ctx(dir),
+    );
+    assert.equal(last.ok, false);
+    assert.match(last.output, /overloaded/);
     assert.equal(
       mgr.clients.size,
       1,
       "all 33 calls share one client; without the synchronous register each would have spawned its own",
     );
-    for (const r of results.slice(0, 32)) assert.equal(r, "pending"); // still hung, none threw
+    const results = await Promise.all(
+      calls.map((c) =>
+        Promise.race([
+          c,
+          new Promise((r) => setTimeout(() => r("pending"), 500)),
+        ]),
+      ),
+    );
+    for (const r of results) assert.equal(r, "pending"); // still hung, none threw
   } finally {
     await stopLspServers(mgr);
   }
