@@ -18,6 +18,7 @@ export const SLASH_COMMANDS = [
   "/theme",
   "/skill",
   "/memory",
+  "/learn",
 ] as const;
 
 export interface ExtCommandContext {
@@ -76,6 +77,7 @@ export function helpText(extra?: ExtCommandTable): string {
     "/theme [auto|dark|light] — show or set the theme mode",
     "/skill <name> — print one skill body on demand (bodies never auto-inject)",
     "/memory — stored facts with entry counts and budget used (injected snapshot is frozen per session)",
+    "/learn — review the recent work on a fork and store durable facts; reports what it learned and what it cost",
   ];
   if (extra) {
     for (const [name, rec] of [...extra.entries()].sort((a, b) =>
@@ -98,6 +100,9 @@ export interface CommandDeps {
   /** `/memory`: the stored facts plus the budget they use, wired to the
    *  capability's own reporter. */
   memoryReport?: () => string;
+  /** `/learn`: run a review of the working branch on a fork, then report what
+   *  was learned and what it cost. Wired to the review capability. */
+  learnRun?: () => Promise<string>;
 }
 
 /** Run a parsed slash command. Validates everything BEFORE touching the log, so
@@ -192,6 +197,13 @@ export async function runLocal(
       if (!deps.memoryReport)
         throw new CommandError("/memory: no memory store loaded");
       return { output: deps.memoryReport(), quit: false };
+    }
+    case "/learn": {
+      if (cmd.args.length > 0)
+        throw new CommandError("/learn takes no arguments");
+      if (!deps.learnRun)
+        throw new CommandError("/learn: no review capability loaded");
+      return { output: await deps.learnRun(), quit: false };
     }
     default: {
       if (extra) {
