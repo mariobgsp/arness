@@ -58,11 +58,22 @@ test("parse reads a YAML block scalar, never a literal '|'", () => {
   );
   assert.equal(s.description, "first line second line");
   assert.equal(s.meta["meta-key"], "kept");
+  // All four forms the `^[|>][+-]?$` regex accepts: literal/folded x keep/strip.
   const folded = parseSkillFile(
     "y",
     `---\ndescription: >-\n  folded\n  text\n---\nb`,
   );
   assert.equal(folded.description, "folded text");
+  const foldedKeep = parseSkillFile(
+    "z",
+    `---\ndescription: >\n  folded\n  text\n---\nb`,
+  );
+  assert.equal(foldedKeep.description, "folded text");
+  const stripped = parseSkillFile(
+    "w",
+    `---\ndescription: |-\n  first line\n  second line\n---\nb`,
+  );
+  assert.equal(stripped.description, "first line second line");
 });
 
 test("parse without frontmatter keeps filename and full body", () => {
@@ -95,6 +106,52 @@ test("loadSkills ignores stray files, needs SKILL.md per dir", async () => {
   assert.ok(!skills.has("note.txt"));
 });
 
+test("an overlay skill's pointer names ITS root, never the seed root", async () => {
+  const r = await root();
+  const overlay = join(r, "overlay");
+  await writeSkill(
+    overlay,
+    "overlay-only",
+    `---\ndescription: an overlay skill\n---\noverlay body`,
+  );
+  const skills = await loadSkills("no-such-dir", r, [overlay]);
+  const index = renderSkillsIndex(skills, {
+    maxEntries: DEFAULT_MAX_ENTRIES,
+    maxChars: 100_000,
+  });
+  const lines = index.split("\n");
+  const line =
+    lines.find((l) => l.startsWith("- overlay-only: ")) ?? "";
+  const pointer = join(overlay, "overlay-only", "SKILL.md");
+  // The emitted pointer resolves to the overlay directory...
+  assert.ok(line.includes(`[read ${pointer}]`), line);
+  assert.equal(
+    await readFile(pointer, "utf8").then(
+      () => true,
+      () => false,
+    ),
+    true,
+  );
+  // ...and the seed-root pointer the header convention would have produced
+  // does NOT exist, so the old shape actively misdirected this skill.
+  const seedPointer = join(skillsSeedDir(), "overlay-only", "SKILL.md");
+  assert.equal(
+    await readFile(seedPointer, "utf8").then(
+      () => true,
+      () => false,
+    ),
+    false,
+  );
+  assert.ok(!line.includes(`${skillsSeedDir()}/overlay-only`), line);
+  // The header names the overlay root too, so a name whose detail line lost the
+  // budget race is still locatable, and a seeded skill keeps the plain
+  // convention with no per-skill suffix.
+  assert.ok((lines[0] ?? "").includes(`; overlays: ${overlay})`), lines[0]);
+  const seeded = lines.find((l) => l.startsWith("- advisor: ")) ?? "";
+  assert.ok(seeded.length > 0, "a seeded skill has a detail line");
+  assert.ok(!seeded.includes("[read "), seeded);
+});
+
 test("index names every skill in the roster, details capped by entries and chars", async () => {
   const r = await root();
   const dir = join(r, "skills");
@@ -117,15 +174,17 @@ test("index names every skill in the roster, details capped by entries and chars
   const lines = index.split("\n");
   assert.equal(
     lines[0],
-    `## Skills (${total}) — bodies: ${skillsSeedDir()}/<name>/SKILL.md`,
+    `## Skills (${total}) — bodies: ${skillsSeedDir()}/<name>/SKILL.md (\`/skill <name>\` = read that file; overlays: ${dir})`,
   );
   // NOTHING is invisible: the roster names every entry, whatever the caps do.
   const roster = lines
     .filter((line) => line.startsWith("all: ") || line.startsWith("  "))
     .join(" ")
     .replace(/\s+/g, " ");
+  // Tokenized, not substring: `ponytail` must not pass on `ponytail-audit`.
+  const rosterNames = roster.split(/[,\s]+/);
   for (const name of names)
-    assert.ok(roster.includes(name), `${name} in roster`);
+    assert.ok(rosterNames.includes(name), `${name} in roster`);
   // Detail lines are the alphabetically-first names, in order, and the char cap
   // (not the entry cap) decides how many fit.
   const details = lines.filter(
@@ -205,6 +264,86 @@ test("a tiny char budget still names every skill and states where the bodies are
   // No detail line fits at all under this budget, and that is stated, not hidden.
   assert.ok(!lines.some((line) => line.startsWith("- zeta:")));
   assert.match(index, /- \.\.\. \(\+2 more: ls .+, then read .+\/SKILL\.md\)$/);
+  // Ceiling, stated rather than implied: the header, the whole roster and the
+  // overflow line are always emitted and roster names are never truncated (the
+  // roster IS the completeness guarantee), so ONE name longer than the entire
+  // budget pushes the index past `maxChars` by the fixed parts' own length.
+  const longName = "n".repeat(300);
+  const oversized = renderSkillsIndex(
+    new Map([
+      [longName, { name: longName, description: "d", body: "", meta: {} }],
+    ]),
+    { maxEntries: 40, maxChars: 200 },
+  );
+  assert.ok(oversized.includes(longName), "the long name is emitted whole");
+  assert.ok(
+    !oversized.split("\n").some((line) => line.startsWith(`- ${longName}: `)),
+    "no detail line fits",
+  );
+  assert.match(oversized, /- \.\.\. \(\+1 more: /);
+  assert.ok(
+    oversized.length > 200,
+    `stated ceiling: the fixed parts alone exceed the cap (${oversized.length})`,
+  );
+});
+
+test("a token-heavy description is emitted whole, never sliced mid-token", () => {
+  const token = `https://example.com/${"a".repeat(120)}`;
+  const index = renderSkillsIndex(
+    new Map([["u", { name: "u", description: token, body: "", meta: {} }]]),
+    { maxEntries: 10 },
+  );
+  const line = index.split("\n").at(-1) ?? "";
+  // Nothing was truncated, so there is no ellipsis and no sliced literal.
+  assert.equal(line, `- u: ${token}`);
+  // An oversized token cannot push the index past the cap either: the line is
+  // dropped into the overflow count, never sliced.
+  const huge = renderSkillsIndex(
+    new Map([
+      [
+        "u",
+        {
+          name: "u",
+          description: `x${"y".repeat(9000)}`,
+          body: "",
+          meta: {},
+        },
+      ],
+    ]),
+    { maxEntries: 10 },
+  );
+  assert.ok(huge.length <= DEFAULT_MAX_CHARS, `index ${huge.length}`);
+  assert.ok(!huge.includes("- u:"));
+});
+
+test("partial options keep the other field's default: maxEntries alone still bounds chars", () => {
+  const desc = "d".repeat(150);
+  const skills = new Map(
+    Array.from({ length: 80 }, (_, i) => {
+      const name = `s-${String(i).padStart(2, "0")}`;
+      return [name, { name, description: desc, body: "", meta: {} }] as const;
+    }),
+  );
+  // ONLY maxEntries is passed. A whole-object default would have left maxChars
+  // undefined here and silently disabled the char cap.
+  const wide = renderSkillsIndex(skills, { maxEntries: 1000 });
+  assert.ok(
+    wide.length <= DEFAULT_MAX_CHARS,
+    `index ${wide.length} within the default char cap`,
+  );
+  const details = wide
+    .split("\n")
+    .filter((line) => line.startsWith("- ") && !line.startsWith("- ..."));
+  assert.ok(details.length < 80, "the default char cap still binds");
+  // And the entry cap alone still binds when the char cap has room to spare.
+  const few = renderSkillsIndex(skills, { maxEntries: 3 });
+  assert.equal(
+    few
+      .split("\n")
+      .filter((line) => line.startsWith("- ") && !line.startsWith("- ..."))
+      .length,
+    3,
+  );
 });
 
 test("a duplicate frontmatter name inside one root is reported, not silent", async () => {
@@ -248,9 +387,10 @@ test("the shipped index carries every SKILL.md on disk within the default caps",
   const problems: string[] = [];
   const skills = await loadSkills("no-such-dir", r, [], problems);
   assert.deepEqual(problems, []);
-  // A load-time loss (name collision, unreadable file) fails here instead of
-  // leaving a green suite over a smaller map.
-  assert.equal(skills.size, onDisk.length);
+  // Name-set equality, not a count: a name collision inside one root collapses
+  // two directories onto one name and fails here. An UNREADABLE SKILL.md cannot
+  // fail here — this test's own readFile skips it too, so both sides lose it.
+  assert.deepEqual([...skills.keys()].sort(), onDisk.sort());
   const cfg = await loadConfig({ env: {}, cwd: r });
   const index = renderSkillsIndex(skills, {
     maxEntries: cfg.skills.maxEntries,
@@ -261,8 +401,11 @@ test("the shipped index carries every SKILL.md on disk within the default caps",
     .filter((line) => line.startsWith("all: ") || line.startsWith("  "))
     .join(" ")
     .replace(/\s+/g, " ");
+  // Tokenized, not substring: dropping `ponytail` cannot hide behind
+  // `ponytail-audit`.
+  const rosterNames = roster.split(/[,\s]+/);
   for (const name of onDisk)
-    assert.ok(roster.includes(name), `${name} in roster`);
+    assert.ok(rosterNames.includes(name), `${name} in roster`);
   // Pinned to the real budget: one more skill cannot push the fixed parts past
   // the cap unnoticed, and with maxEntries at 80 the entry cap is not what
   // decides what shows.

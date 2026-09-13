@@ -9,7 +9,8 @@
  * The index names EVERY skill in an alphabetical roster (nothing is invisible
  * at any count), then spends the remaining budget on `- <name>: <description>`
  * detail lines. Its header names the directory the bodies live in, so a body is
- * reachable from the index alone.
+ * reachable from the index alone, and a skill loaded from an overlay root
+ * carries its own file path instead of inheriting the seed-root convention.
  *
  * Roots low to high: bundled `assets/skills/`, user `skillsDir`, then
  * `<cwd>/.arness/skills/`. One `SKILL.md` per directory, later roots win on
@@ -29,6 +30,11 @@ export interface Skill {
   description: string;
   body: string;
   meta: Record<string, unknown>;
+  /** Directory this skill was loaded from, so its body is
+   *  `<dir>/<name>/SKILL.md`. Absent only on a hand-built Skill; the loader
+   *  always sets it, which is what lets the index point at a user or project
+   *  overlay root rather than assuming the seed root. */
+  dir?: string;
 }
 
 export interface SkillsIndexOptions {
@@ -133,14 +139,16 @@ async function loadSkillsDir(
   } catch {
     return; // missing root: the other roots cover it, never fatal
   }
-  const names = entries.map((e) => e.name).sort((a, b) => (a < b ? -1 : 1));
+  const dirs = entries
+    .filter((e) => e.isDirectory())
+    .sort((a, b) => (a.name < b.name ? -1 : 1));
   const seenHere = new Set<string>();
-  for (const name of names) {
-    const entry = entries.find((e) => e.name === name);
-    if (!entry?.isDirectory()) continue;
+  for (const entry of dirs) {
+    const name = entry.name;
     try {
       const text = await readFile(join(dir, name, "SKILL.md"), "utf8");
       const skill = parseSkillFile(name, text);
+      skill.dir = dir;
       // Two directories inside ONE root resolving to the same name is a load-time
       // loss, not the intended later-root-wins override: say so. Overrides across
       // roots stay silent, they are the documented overlay behaviour.
@@ -173,13 +181,18 @@ export async function loadSkills(
   return skills;
 }
 
-/** Word-boundary cut with a visible ellipsis, never a silent mid-word slice. */
+/** Word-boundary cut with a visible ellipsis, never a silent mid-word slice.
+ *  A window holding no space at all is a single token — a URL, a hash, an
+ *  identifier — and is returned WHOLE: an ellipsis-marked slice of a token
+ *  reads as if the token ended there. Nothing is truncated in that case, so
+ *  there is no ellipsis to keep. The caller's char budget bounds the line, and
+ *  a line that does not fit is dropped from the detail lines, not sliced. */
 function truncateAtWord(text: string, max: number): string {
   if (text.length <= max) return text;
   const cut = text.slice(0, max - 1);
   const space = cut.lastIndexOf(" ");
-  const head = space > 0 ? cut.slice(0, space) : cut;
-  return `${head.trimEnd()}…`;
+  if (space <= 0) return text;
+  return `${cut.slice(0, space).trimEnd()}…`;
 }
 
 /** Complete alphabetical roster, wrapped: every name, always, at any count. */
@@ -199,22 +212,44 @@ function renderRoster(names: string[]): string {
   return lines.join("\n");
 }
 
-/** Capped index block for the system prompt: header naming the bodies root, an
- *  alphabetical roster naming EVERY skill, then `- <name>: <description>`
- *  detail lines while the char budget lasts. Overflow collapses to one line
- *  naming the count, a list command, and the per-skill path, so its remainder
- *  stays reachable. Header, roster and overflow line are always emitted — the
- *  caps bound the detail lines, and `maxChars` is honoured whenever the fixed
- *  parts leave room for any of them. Bodies never appear here. */
+/** Capped index block for the system prompt: header naming the bodies root (and
+ *  defining the `/skill <name>` shorthand the skill bodies use), an alphabetical
+ *  roster naming EVERY skill, then `- <name>: <description>` detail lines while
+ *  the char budget lasts. Overflow collapses to one line naming the count, a
+ *  list command, and the per-skill path, so its remainder stays reachable.
+ *
+ *  Ceiling, stated rather than implied: the header, the roster and the overflow
+ *  line are always emitted, and roster names are never truncated because the
+ *  roster IS the completeness guarantee. When those fixed parts alone exceed
+ *  `maxChars` the index exceeds it by exactly that much (one 300-char name with
+ *  `maxChars: 200` yields ~480); only the detail lines are bounded by the caps.
+ *
+ *  A skill whose load-time `dir` differs from `bodiesRoot` — a user or project
+ *  overlay skill — names its own `SKILL.md` on its detail line, and its root is
+ *  named in the header, so no pointer sends the model to the seed root for a
+ *  body that is not there. Bodies never appear here. */
 export function renderSkillsIndex(
   skills: Map<string, Skill>,
   opts: SkillsIndexOptions = {},
 ): string {
   const maxEntries = opts.maxEntries ?? DEFAULT_MAX_ENTRIES;
   const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
+  // The absolute seed path is a per-install constant, so the cached prefix
+  // still hits turn to turn. Kept absolute on purpose: model file tools are
+  // cwd-relative and the seed root is the install dir, not cwd. It discloses
+  // the local install path (username, project name) to the provider — the cost
+  // of a pointer the model can actually resolve.
   const root = opts.bodiesRoot ?? skillsSeedDir();
   const names = [...skills.keys()].sort((a, b) => (a < b ? -1 : 1));
-  const header = `## Skills (${names.length}) — bodies: ${root}/<name>/SKILL.md`;
+  const overlays = [
+    ...new Set(
+      [...skills.values()]
+        .map((s) => s.dir)
+        .filter((d): d is string => d !== undefined && d !== root),
+    ),
+  ];
+  const overlayNote = overlays.length > 0 ? `; overlays: ${overlays.join(", ")}` : "";
+  const header = `## Skills (${names.length}) — bodies: ${root}/<name>/SKILL.md (\`/skill <name>\` = read that file${overlayNote})`;
   if (names.length === 0) return header;
   const roster = renderRoster(names);
   const overflow = (n: number): string =>
@@ -224,8 +259,13 @@ export function renderSkillsIndex(
   let shown = 0;
   for (const name of names) {
     if (shown >= maxEntries) break;
-    const desc = skills.get(name)?.description ?? "";
-    const line = `- ${name}: ${truncateAtWord(desc, RENDER_DESC_CHARS)}`;
+    const skill = skills.get(name);
+    const desc = skill?.description ?? "";
+    const own =
+      skill?.dir !== undefined && skill.dir !== root
+        ? ` [read ${join(skill.dir, name, "SKILL.md")}]`
+        : "";
+    const line = `- ${name}: ${truncateAtWord(desc, RENDER_DESC_CHARS)}${own}`;
     // Reserve the overflow line's length, so appending it cannot overshoot.
     const rest = names.length - shown - 1;
     const reserve = rest > 0 ? 1 + overflow(rest).length : 0;
