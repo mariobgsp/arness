@@ -99,7 +99,7 @@ The block:
 
 Include the `### Triage labels` sub-block, and write `docs/agents/triage-labels.md`, only when `triage` is installed and Section B ran. When it isn't, both are omitted.
 
-Then write the docs files following the tracker's shape (seed templates noted alongside the skill, see meta). For "other" issue trackers, write `docs/agents/issue-tracker.md` from scratch using the user's description.
+Then write the docs files following the tracker's shape, using the `### Issue tracker`, `### Triage labels`, and `### Domain docs` blocks above as the templates for each file. For "other" issue trackers, write `docs/agents/issue-tracker.md` from scratch using the user's description.
 
 ### 5. Done
 

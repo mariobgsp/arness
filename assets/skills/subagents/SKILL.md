@@ -1,6 +1,6 @@
 ---
 name: subagents
-description: Delegate to role-overlay children for bounded handoffs, parallel review, and coordinated writer/challenge/review loops. Use when one parent agent should stay in control while children supply focused context, planning, review, or execution.
+description: Delegate to role-overlay children for bounded handoffs, parallel review, and coordinated writer/challenge loops, with the parent staying in control.
 ---
 
 # Subagents

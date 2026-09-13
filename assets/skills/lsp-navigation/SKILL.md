@@ -22,7 +22,7 @@ Use `lsp.diagnostics` before builds/tests and after touching several files:
 
 `severity` is the **minimum** severity to report, one of `error`, `warning`, `info`, `hint`; leaving it off reports everything cached. `lsp.diagnostics_all` groups by file and takes an optional `root` to keep unrelated directories out of the answer.
 
-The LSP capability is off unless servers are configured (`lsp.servers` in the config). If a pull reports no server for the file's language, say so rather than reading the absence as "no errors".
+Servers resolve from the file's extension and the project's markers (ts, python, rust, go, clangd); `lsp.servers` in the config only **overrides** those entries, it does not switch the capability on or off. If a pull reports no server for the language, say so rather than reading the absence as "no errors".
 
 ## Navigation (Code Intelligence)
 
@@ -48,7 +48,7 @@ Both are **1-based** line and character, and both answer from what the server ha
 - **`lsp.definition` returns nothing?** The file may not be indexed yet. `read` it, then retry — the pull is what wakes the server for that file.
 - **Empty diagnostics for a file you know is broken?** Same cause: pull the file explicitly before trusting a workspace-wide answer.
 - **Query from the definition site**, not a usage site, when you are hunting usages with `grep`: a usage-site pattern is partial by construction.
-- **Slow servers** (Rust, Java) answer the second pull, not the first.
+- **Slow servers** (Rust, Go, or a language you configured) answer the second pull, not the first.
 
 ## Golden Rule
 

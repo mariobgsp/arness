@@ -1,6 +1,6 @@
 ---
 name: codebase-design
-description: Shared vocabulary for designing deep modules. Use when the user wants to design or improve a module's interface, find deepening opportunities, decide where a seam goes, make code more testable or navigable, or when another skill needs the deep-module vocabulary.
+description: Shared vocabulary for deep modules: module, interface, depth, seam, adapter, leverage, locality. Use to design a module's interface, find deepening opportunities, or place a seam.
 sidecars: [DEEPENING.md, DESIGN-IT-TWICE.md]
 ---
 
@@ -111,5 +111,5 @@ Good interfaces make testing natural:
 
 ## Going deeper
 
-- **Deepening a cluster given its dependencies**: dependency categories, seam discipline, and replace-don't-layer testing (see the skill's companion deepening note in meta).
-- **Exploring alternative interfaces**: design the interface several radically different ways, then compare on depth, locality, and seam placement (see the companion design-it-twice note in meta).
+- **Deepening a cluster given its dependencies**: dependency categories, seam discipline, and replace-don't-layer testing (apply _Principles_ above: the deletion test, and "the interface is the test surface").
+- **Exploring alternative interfaces (design-it-twice)**: spawn a pair of `task` children, each designing the interface independently from the same brief, then compare on depth, locality, and seam placement.

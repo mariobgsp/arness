@@ -20,7 +20,9 @@ Every comment or issue posted to the issue tracker during triage **must** start 
 
 ## Reference docs
 
-The skill's companion notes describe how to write durable agent briefs and how the `.out-of-scope/` knowledge base works (see meta).
+An **agent brief** is a self-contained issue or comment an agent can pick up cold: the problem, the acceptance criteria, the files and contracts in play, how the work will be verified, and what is explicitly out of scope. Write it where the tracker keeps issues; on a local tracker that is one file per issue under `.scratch/`.
+
+`.out-of-scope/` is the knowledge base of **rejected** requests: one markdown file per rejection, titled after the request, saying what was declined, why, and what would change the answer. Link it from the comment that closes the issue.
 
 ## Roles
 
@@ -77,13 +79,13 @@ Show counts and a one-line summary per item. Let the maintainer pick.
 4. **Grill (if needed).** If the request needs fleshing out, read the grilling skill (`/skill grilling`) and the domain-modeling skill (`/skill domain-modeling`), and grill it into shape a round of questions at a time, sharpening domain terms and updating `CONTEXT.md`/ADRs inline as decisions land.
 
 5. **Apply the outcome:**
-   - `ready-for-agent`: post an agent brief comment (per the companion brief note).
+   - `ready-for-agent`: post an agent brief comment (per the brief recipe above).
    - `ready-for-human`: same structure as an agent brief, but note why it can't be delegated (judgment calls, external access, design decisions, manual testing).
    - `needs-info`: post triage notes (template below).
    - For `wontfix`, close the issue, with the comment depending on *why*:
      - **Already implemented**: the change already exists in the codebase. Point to where it lives; do **not** write to `.out-of-scope/` (that KB is for *rejected* requests, not built ones).
      - **Rejected (bug)**: give a polite explanation, then close.
-     - **Rejected (enhancement)**: write to `.out-of-scope/`, link to it from a comment, then close (per the companion out-of-scope note).
+     - **Rejected (enhancement)**: write to `.out-of-scope/`, link to it from a comment, then close (per the out-of-scope recipe above).
    - `needs-triage`: apply the role. Optional comment if there's partial progress.
 
 ## Quick state override

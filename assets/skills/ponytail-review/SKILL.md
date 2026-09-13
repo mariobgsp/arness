@@ -1,6 +1,6 @@
 ---
 name: ponytail-review
-description: Code review focused exclusively on over-engineering. Finds what to delete: reinvented standard library, unneeded dependencies, speculative abstractions, dead flexibility. One line per finding: location, what to cut, what replaces it. Use when the user says "review for over-engineering", "what can we delete", "is this over-engineered", "simplify review", or asks for a ponytail review. Complements correctness-focused review, this one only hunts complexity.
+description: Review a diff for over-engineering only: reinvented stdlib, unneeded dependencies, speculative abstractions. One line per finding: location, cut, replacement. Trigger: "what can we delete".
 ---
 
 Review diffs for unnecessary complexity. One line per finding: location, what

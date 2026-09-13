@@ -8,7 +8,7 @@ slashOrig: [/grill-with-docs, /grill-me, /grilling, /handoff, /prototype, /to-sp
 
 # Find Skill
 
-You don't remember every skill, so ask. The always-loaded index carries one line per skill; `/skill <name>` prints the full body on demand.
+You don't remember every skill, so ask. The always-loaded index lists every skill by name, and its header names the directory the bodies live in: read `<bodies-root>/<name>/SKILL.md` for the full body, or use `/skill <name>` in the TUI. The index also carries a one-line description for as many skills as fit its budget.
 
 A **flow** is a path through the skills. Most paths run along one **main flow**, and two **on-ramps** merge onto it. Everything else is standalone, or a vocabulary layer that runs underneath.
 
