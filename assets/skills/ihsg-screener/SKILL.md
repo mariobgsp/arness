@@ -49,7 +49,7 @@ tickers file; keep `--workers <= 8` (Yahoo throttles bursts; ~5–10 min per 100
    long horizons = trend agreement; short green / long red = counter-trend bounce, size down.
 6. Never present raw scores without the evidence line. Never recommend position size —
    report `risk_pct` (stop distance) and let the user size.
-5. For single-stock verdicts with trailing performance, regime behavior, and 20d VWAP, use `ihsg-deepdive` instead.
+7. For single-stock verdicts with trailing performance, regime behavior, and 20d VWAP, use `ihsg-deepdive` instead.
 
 ## Cross + big-picture reading (also in every `screen` row)
 
