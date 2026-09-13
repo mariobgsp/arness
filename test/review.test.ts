@@ -176,7 +176,9 @@ async function fixture(opts: { preStore?: string } = {}): Promise<Fixture> {
 /** Enough events on the working branch to clear the review's own event floor. */
 async function seed(session: Session, turns = 4): Promise<void> {
   for (let i = 0; i < turns; i += 1) {
-    await session.appendEvent("user_message", { text: `turn ${i}: do the thing` });
+    await session.appendEvent("user_message", {
+      text: `turn ${i}: do the thing`,
+    });
     await session.appendEvent("assistant_message", { text: `done ${i}` });
   }
 }
@@ -220,7 +222,9 @@ test("a review forks: the working branch keeps its event count and its last even
   const f = await fixture();
   await seed(f.session, 4);
   const fake = fakeProvider([
-    calls(addCall("c1", "gate", "node --run verify is the gate before a commit")),
+    calls(
+      addCall("c1", "gate", "node --run verify is the gate before a commit"),
+    ),
     {},
   ]);
   const before = f.session.eventsOf("main");
@@ -231,7 +235,10 @@ test("a review forks: the working branch keeps its event count and its last even
   assert.equal(fake.requests.length, 2, "the extraction turn, then its answer");
 
   const after = f.session.eventsOf("main");
-  assert.deepEqual(after.map((e) => e.id), before.map((e) => e.id));
+  assert.deepEqual(
+    after.map((e) => e.id),
+    before.map((e) => e.id),
+  );
   assert.equal(after.length, before.length);
   assert.equal(after[after.length - 1]?.id, before[before.length - 1]?.id);
   // The review's own instruction and probing are not in the working context.
@@ -246,8 +253,14 @@ test("a review forks: the working branch keeps its event count and its last even
   assert.equal(f.session.currentBranchId, "main");
 
   // The fact landed, remembered as having come from the review branch.
-  assert.match(await storeText(f), /node --run verify is the gate before a commit/);
-  assert.equal(f.memory.facts("memory")[0]?.provenance?.branch, outcome.branchId);
+  assert.match(
+    await storeText(f),
+    /node --run verify is the gate before a commit/,
+  );
+  assert.equal(
+    f.memory.facts("memory")[0]?.provenance?.branch,
+    outcome.branchId,
+  );
   assert.match(formatReview(outcome), /learned 1 fact · cost /);
 });
 
@@ -318,7 +331,9 @@ test("a secret-shaped candidate is dropped with a note and never stored", async 
   await seed(f.session, 4);
   const token = "ghp_AbCdEfGhIjKlMnOpQrStUvWx0345";
   const fake = fakeProvider([
-    calls(addCall("c1", "ci", `the CI token is ${token}, keep it out of the repo`)),
+    calls(
+      addCall("c1", "ci", `the CI token is ${token}, keep it out of the repo`),
+    ),
     {},
   ]);
   const outcome = await start(f, fake).run("manual");
@@ -328,7 +343,10 @@ test("a secret-shaped candidate is dropped with a note and never stored", async 
   assert.match(outcome.dropped[0] ?? "", /credential prefix/);
   const raw = await storeText(f);
   assert.ok(!raw.includes(token), "the credential is not in the store");
-  assert.ok(!raw.includes("the CI token is"), "the candidate itself is not in the store");
+  assert.ok(
+    !raw.includes("the CI token is"),
+    "the candidate itself is not in the store",
+  );
 
   // The note lives on the review branch, names the shape, and does not echo it.
   const notes = f.session
@@ -339,7 +357,10 @@ test("a secret-shaped candidate is dropped with a note and never stored", async 
   assert.ok(!JSON.stringify(notes[0]).includes(token));
 
   const report = formatReview(outcome);
-  assert.match(report, /dropped 1 candidate: a key with a credential prefix — never stored/);
+  assert.match(
+    report,
+    /dropped 1 candidate: a key with a credential prefix — never stored/,
+  );
   assert.ok(!report.includes(token));
 });
 
@@ -348,8 +369,14 @@ test("secret shapes are recognised, ordinary prose is not", () => {
     findSecret("Documents under docs/ are reviewed before a merge"),
     null,
   );
-  assert.equal(findSecret("the prod password: correct-horse-battery"), "an assigned credential");
-  assert.equal(findSecret("Authorization: Bearer abcdefghijklmnop"), "a bearer token");
+  assert.equal(
+    findSecret("the prod password: correct-horse-battery"),
+    "an assigned credential",
+  );
+  assert.equal(
+    findSecret("Authorization: Bearer abcdefghijklmnop"),
+    "a bearer token",
+  );
 });
 
 /* ------------------------------------------------------------------ */
@@ -374,7 +401,11 @@ test("the fact cap stops the review, writes no more facts, and says which cap", 
   assert.equal(outcome.facts.length, 2);
   assert.equal(f.memory.facts("memory").length, 2);
   assert.equal(occurrences(await storeText(f), "third durable fact"), 0);
-  assert.equal(fake.requests.length, 1, "the cap stops the turn instead of arguing");
+  assert.equal(
+    fake.requests.length,
+    1,
+    "the cap stops the turn instead of arguing",
+  );
   assert.match(formatReview(outcome), /stopped: the fact cap/);
 });
 
@@ -389,7 +420,10 @@ test("the input cap refuses before the fork: no request, no event written", asyn
   );
 
   assert.equal(outcome.status, "capped");
-  assert.match(outcome.reason, /would consider ~\d+ input tokens, over the 100-token cap \(no request sent\)/);
+  assert.match(
+    outcome.reason,
+    /would consider ~\d+ input tokens, over the 100-token cap \(no request sent\)/,
+  );
   assert.equal(fake.requests.length, 0, "not one provider call");
   assert.equal(f.session.events.length, before, "not one event appended");
   assert.equal(outcome.branchId, null);
@@ -425,7 +459,10 @@ test("the output cap is on the wire and stops the review when it is hit", async 
 test("the whole-review ceiling stops the review and reports the spend", async () => {
   const f = await fixture();
   await seed(f.session, 4);
-  const fake = fakeProvider([calls(addCall("c1", "gate", "the gate is node --run verify")), {}]);
+  const fake = fakeProvider([
+    calls(addCall("c1", "gate", "the gate is node --run verify")),
+    {},
+  ]);
   const outcome = await start(f, fake, { caps: { maxReviewTokens: 50 } }).run(
     "manual",
   );
@@ -494,7 +531,10 @@ test("skip: too few events in the session", async () => {
   const outcome = await start(f, fake).run("manual");
 
   assert.equal(outcome.status, "skipped");
-  assert.match(outcome.reason, /1 events on this branch, under the 6-event floor/);
+  assert.match(
+    outcome.reason,
+    /1 events on this branch, under the 6-event floor/,
+  );
   assert.equal(fake.requests.length, 0);
   assert.equal(f.session.events.length, before);
 });
@@ -533,7 +573,10 @@ test("a provider error fails open: the session is intact and the reason is noted
   assert.equal(notes.length, 1);
   assert.equal(notes[0]?.data.status, "failed");
   assert.match(String(notes[0]?.data.reason), /503/);
-  assert.match(formatReview(outcome), /review failed: .* \(the session is untouched\)/);
+  assert.match(
+    formatReview(outcome),
+    /review failed: .* \(the session is untouched\)/,
+  );
 });
 
 /* ------------------------------------------------------------------ */
@@ -550,7 +593,11 @@ test("the review's cost lands in the existing ledger, on the review branch", asy
   const outcome = await start(f, fake).run("manual");
 
   const rows = await readLedger(f.ledger);
-  assert.equal(rows.length, 2, "one row per provider call, the loop's own rows");
+  assert.equal(
+    rows.length,
+    2,
+    "one row per provider call, the loop's own rows",
+  );
   assert.ok(rows.every((r) => r.branchId === outcome.branchId));
   assert.equal(
     rows.reduce((sum, r) => sum + r.input, 0),
@@ -567,13 +614,19 @@ test("the cadence is off by default: no fork, no tokens", async () => {
   const f = await fixture();
   await seed(f.session, 4);
   const fake = fakeProvider([{}]);
-  const review = start(f, fake, { reviewCfg: { everyTurns: 0, onSessionEnd: false } });
+  const review = start(f, fake, {
+    reviewCfg: { everyTurns: 0, onSessionEnd: false },
+  });
   const before = f.session.events.length;
 
   for (let i = 0; i < 3; i += 1)
     assert.equal(await review.turnDone(true), null);
   assert.equal(await review.sessionEnd(), null);
-  assert.equal(fake.requests.length, 0, "the default configuration spends nothing");
+  assert.equal(
+    fake.requests.length,
+    0,
+    "the default configuration spends nothing",
+  );
   assert.equal(f.session.events.length, before);
   assert.equal(f.session.listBranches().length, 1, "no fork");
 });
@@ -585,9 +638,15 @@ test("the cadence fires when it is turned on: every N completed turns, and at se
     calls(addCall("c1", "gate", "node --run verify is the gate")),
     {},
   ]);
-  const review = start(f, fake, { reviewCfg: { everyTurns: 2, onSessionEnd: true } });
+  const review = start(f, fake, {
+    reviewCfg: { everyTurns: 2, onSessionEnd: true },
+  });
 
-  assert.equal(await review.turnDone(false), null, "a failed turn is not reviewed");
+  assert.equal(
+    await review.turnDone(false),
+    null,
+    "a failed turn is not reviewed",
+  );
   assert.equal(await review.turnDone(true), null, "turn 1 of 2");
   const fired = await review.turnDone(true);
   assert.equal(fired?.status, "learned", "turn 2 of 2 reviews");
@@ -628,7 +687,8 @@ test("/learn exists in all three places the other slash commands do", async () =
     /no review capability loaded/,
   );
   await assert.rejects(
-    async () => runLocal(parsed("/learn now"), { ...deps, learnRun: async () => "" }),
+    async () =>
+      runLocal(parsed("/learn now"), { ...deps, learnRun: async () => "" }),
     /takes no arguments/,
   );
 });
@@ -643,5 +703,8 @@ test("a review reports its outcome through the same formatter the host prints", 
     dropped: [],
     cost: { input: 1200, output: 30, cachedRead: 0, total: 1230 },
   };
-  assert.match(formatReview(outcome), /^review on b7: nothing durable was found · cost 1\.2k in \/ 30 out$/);
+  assert.match(
+    formatReview(outcome),
+    /^review on b7: nothing durable was found · cost 1\.2k in \/ 30 out$/,
+  );
 });

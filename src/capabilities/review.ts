@@ -86,7 +86,12 @@ One or two sentences per fact, self-contained, phrased so it is useful without t
 
 export type ReviewTrigger = "manual" | "cadence" | "session_end";
 
-export type ReviewStatus = "learned" | "empty" | "skipped" | "capped" | "failed";
+export type ReviewStatus =
+  | "learned"
+  | "empty"
+  | "skipped"
+  | "capped"
+  | "failed";
 
 export interface ReviewCost {
   input: number;
@@ -170,7 +175,10 @@ const SECRET_PATTERNS: readonly { label: string; re: RegExp }[] = [
     label: "a key with a credential prefix",
     re: /\b(?:sk|pk|rk|ghp|gho|ghs|ghu|glpat|xox[aboprs]|AKIA|ASIA|hf|np)[-_][A-Za-z0-9_-]{10,}/,
   },
-  { label: "a JSON web token", re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./ },
+  {
+    label: "a JSON web token",
+    re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./,
+  },
   {
     label: "an assigned credential",
     re: /(api[_-]?key|secret|password|passwd|passphrase|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|credential)s?\s*(?:[:=]|is)\s*\S{6,}/i,
@@ -213,7 +221,8 @@ function reviewTools(
       ...tool,
       run: async (args, ctx) => {
         const text = typeof args.text === "string" ? args.text : "";
-        const candidate = `${typeof args.title === "string" ? args.title : ""} ${text}`.trim();
+        const candidate =
+          `${typeof args.title === "string" ? args.title : ""} ${text}`.trim();
         if (candidate !== "") {
           if (state.facts.length >= caps.maxFacts) {
             state.capReason = `the fact cap (${caps.maxFacts} facts per review) is reached`;
@@ -352,7 +361,10 @@ export function startReviewCapability(
     // lift the review's own cap, so the cap becomes the floor for this call.
     const budget = {
       requestedMaxTokens,
-      maxTokensFloor: Math.min(config.optimizer.maxTokensFloor, requestedMaxTokens),
+      maxTokensFloor: Math.min(
+        config.optimizer.maxTokensFloor,
+        requestedMaxTokens,
+      ),
     };
     const optimize = optimizeOptions(config, budget);
 
@@ -366,7 +378,9 @@ export function startReviewCapability(
       const considered = report.estInput + estimateTokens(REVIEW_PROMPT);
       if (report.refused !== null)
         return {
-          ...skipped(`stopped: the review prompt cannot fit the window (${report.refused})`),
+          ...skipped(
+            `stopped: the review prompt cannot fit the window (${report.refused})`,
+          ),
           status: "capped" as const,
         };
       if (considered > caps.maxInputTokens)
@@ -381,7 +395,9 @@ export function startReviewCapability(
       try {
         branchId = (await session.forkBranch(head)).id;
       } catch (err) {
-        return skipped(`skipped: could not fork a review branch (${errText(err)})`);
+        return skipped(
+          `skipped: could not fork a review branch (${errText(err)})`,
+        );
       }
 
       try {

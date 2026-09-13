@@ -427,7 +427,10 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
   // false this manager never forks and never spends a token.
   const review = startReviewCapability(cfg.review, {
     session,
-    provider: createOpenAIProvider({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey }),
+    provider: createOpenAIProvider({
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey,
+    }),
     registry,
     memory,
     config: cfg,
