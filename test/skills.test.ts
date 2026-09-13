@@ -120,8 +120,7 @@ test("an overlay skill's pointer names ITS root, never the seed root", async () 
     maxChars: 100_000,
   });
   const lines = index.split("\n");
-  const line =
-    lines.find((l) => l.startsWith("- overlay-only: ")) ?? "";
+  const line = lines.find((l) => l.startsWith("- overlay-only: ")) ?? "";
   const pointer = join(overlay, "overlay-only", "SKILL.md");
   // The emitted pointer resolves to the overlay directory...
   assert.ok(line.includes(`[read ${pointer}]`), line);

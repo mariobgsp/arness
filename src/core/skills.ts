@@ -248,7 +248,8 @@ export function renderSkillsIndex(
         .filter((d): d is string => d !== undefined && d !== root),
     ),
   ];
-  const overlayNote = overlays.length > 0 ? `; overlays: ${overlays.join(", ")}` : "";
+  const overlayNote =
+    overlays.length > 0 ? `; overlays: ${overlays.join(", ")}` : "";
   const header = `## Skills (${names.length}) — bodies: ${root}/<name>/SKILL.md (\`/skill <name>\` = read that file${overlayNote})`;
   if (names.length === 0) return header;
   const roster = renderRoster(names);
