@@ -213,6 +213,32 @@ test("roles load from seeds with foreign frontmatter keys in meta", async () => 
   assert.deepEqual(roles.get("explore")?.tools, ["read", "grep", "find", "ls"]);
 });
 
+test("every loaded role uses only registry tools", async () => {
+  const h = await harness();
+  const allowed = new Set([
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "find",
+    "ls",
+    "bash",
+    "web_search",
+    "web_fetch",
+    "task",
+  ]);
+  const roles = await loadRoles(h.config.agents.rolesDir, h.root);
+  assert.ok(roles.size >= 2);
+  for (const role of roles.values()) {
+    assert.ok(role.name !== "", `role needs a name`);
+    for (const tool of role.tools)
+      assert.ok(
+        allowed.has(tool),
+        `role ${role.name} uses foreign tool ${tool}`,
+      );
+  }
+});
+
 test("role without frontmatter keeps filename and full body", () => {
   const r = parseRoleFile("plain", "just a body");
   assert.equal(r.name, "plain");
