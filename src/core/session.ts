@@ -54,6 +54,8 @@ export interface Session {
   forkBranch(atEventId?: string): Promise<Branch>;
   switchBranch(branchId: string): Promise<void>;
   branch(branchId?: string): Branch;
+  /** Read-only branch list; fork/switch are the only writers. */
+  listBranches(): Branch[];
   eventsOf(branchId?: string): Event[];
   eventById(id: string): Event | undefined;
 }
@@ -230,6 +232,10 @@ class SessionStore implements Session {
     const b = this.#state.branches.get(branchId);
     if (!b) throw new Error(`unknown branch: ${branchId}`);
     return b;
+  }
+
+  listBranches(): Branch[] {
+    return [...this.#state.branches.values()];
   }
 
   eventById(id: string): Event | undefined {

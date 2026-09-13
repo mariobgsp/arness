@@ -40,6 +40,7 @@ export interface ArnessConfig {
   maxTokens: number | null;
   optimizer: OptimizerConfig;
   notices: NoticesConfig;
+  theme: ThemeConfig;
   /** model-id pattern (substring, `*` wildcard) -> limits. First match wins. */
   modelLimits: Record<string, ModelLimits>;
   configDir: string;
@@ -47,7 +48,13 @@ export interface ArnessConfig {
   cwd: string;
 }
 
-/** In-transcript notices. Each one costs a line and buys a diagnosis. */
+/** Theme variant selection. `auto` follows omarchy when a staged theme exists
+ *  (missing tokens come from the builtin matching omarchy's own mode, dark
+ *  when there is no staged theme at all); `dark`/`light` force a builtin. */
+export interface ThemeConfig {
+  mode: "auto" | "dark" | "light";
+}
+
 export interface NoticesConfig {
   /** Say so when a turn's prompt cache misses unexpectedly. */
   cacheMiss: boolean;
@@ -69,6 +76,7 @@ const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
     reserveTokens: 32_000,
   },
   notices: { cacheMiss: true },
+  theme: { mode: "auto" },
   modelLimits: {
     "*claude*": { contextWindow: 1_000_000, maxOutputTokens: 64_000 },
     "*deepseek*": { contextWindow: 1_048_576, maxOutputTokens: 384_000 },
@@ -113,6 +121,7 @@ function mergeFile(
     ...base,
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
+    theme: { ...base.theme },
     modelLimits: { ...base.modelLimits },
   };
   const str = (key: "model" | "provider" | "baseUrl" | "apiKey"): void => {
@@ -173,6 +182,18 @@ function mergeFile(
       };
     }
   }
+  if (raw.theme !== undefined) {
+    if (!isRecord(raw.theme))
+      throw new ConfigError(`bad config ${path}: "theme" must be an object`);
+    const m = raw.theme.mode;
+    if (m !== undefined) {
+      if (m !== "auto" && m !== "dark" && m !== "light")
+        throw new ConfigError(
+          `bad config ${path}: "theme.mode" must be auto|dark|light`,
+        );
+      out.theme.mode = m;
+    }
+  }
   return out;
 }
 
@@ -184,6 +205,7 @@ function applyEnv(
     ...base,
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
+    theme: { ...base.theme },
   };
   if (env.ARNESS_MODEL) out.model = env.ARNESS_MODEL;
   if (env.ARNESS_PROVIDER) out.provider = env.ARNESS_PROVIDER;
@@ -216,6 +238,7 @@ export async function loadConfig(
     ...DEFAULTS,
     optimizer: { ...DEFAULTS.optimizer },
     notices: { ...DEFAULTS.notices },
+    theme: { ...DEFAULTS.theme },
     modelLimits: { ...DEFAULTS.modelLimits },
     ...dirs,
     cwd,

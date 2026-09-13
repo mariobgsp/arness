@@ -1,0 +1,139 @@
+/**
+ * Slash commands. The loop never imports this module: the TUI parses a line,
+ * runs the local command itself, and only sends non-slash lines to `runTurn`.
+ * Unknown commands are an error, never silence.
+ */
+
+import type { Session } from "./session.ts";
+import { readLedger, summarize, formatSavings } from "../optimizer/report.ts";
+import type { ThemeMode } from "../tui/theme.ts";
+
+export const SLASH_COMMANDS = [
+  "/help",
+  "/quit",
+  "/fork",
+  "/branches",
+  "/switch",
+  "/savings",
+  "/theme",
+] as const;
+
+export interface ParsedSlash {
+  name: string;
+  args: string[];
+  raw: string;
+}
+
+export class CommandError extends Error {}
+
+/** Start-of-line `/` only. Returns null for ordinary input (including an empty
+ *  line and a `/` that is not first). */
+export function parseSlash(line: string): ParsedSlash | null {
+  if (!line.startsWith("/")) return null;
+  const parts = line
+    .trim()
+    .split(/\s+/)
+    .filter((p) => p !== "");
+  const name = parts[0] ?? "";
+  if (name === "" || name === "/")
+    throw new CommandError(`unknown command: ${line.trim()}`);
+  return { name, args: parts.slice(1), raw: line.trim() };
+}
+
+export function helpText(): string {
+  return [
+    "/help — this list",
+    "/quit — leave (empty line twice also works via Ctrl+D)",
+    "/fork [eventId] — branch from an event (default: branch head); pointer only, no copying",
+    "/branches — list branches with their heads",
+    "/switch <id> — move the pointer to another branch",
+    "/savings — optimizer totals from the ledger",
+    "/theme [auto|dark|light] — show or set the theme mode",
+  ].join("\n");
+}
+
+export interface CommandDeps {
+  session: Session;
+  ledgerPath?: string;
+  themeMode: () => ThemeMode;
+  setThemeMode: (mode: ThemeMode) => void;
+}
+
+/** Run a parsed slash command. Validates everything BEFORE touching the log, so
+ *  a failing command leaves the session file byte-identical. Returns the text
+ *  to print plus whether the TUI should quit. */
+export async function runLocal(
+  cmd: ParsedSlash,
+  deps: CommandDeps,
+): Promise<{ output: string; quit: boolean }> {
+  switch (cmd.name) {
+    case "/help":
+      if (cmd.args.length > 0)
+        throw new CommandError("/help takes no arguments");
+      return { output: helpText(), quit: false };
+    case "/quit":
+      if (cmd.args.length > 0)
+        throw new CommandError("/quit takes no arguments");
+      return { output: "bye", quit: true };
+    case "/branches": {
+      if (cmd.args.length > 0)
+        throw new CommandError("/branches takes no arguments");
+      const lines: string[] = [];
+      for (const b of deps.session.listBranches()) {
+        const cur = b.id === deps.session.currentBranchId ? "*" : " ";
+        lines.push(
+          `${cur} ${b.id} head=${b.headEventId ?? "(empty)"}${b.forkedAtEventId ? ` forkedAt=${b.forkedAtEventId}` : ""}`,
+        );
+      }
+      return { output: lines.join("\n"), quit: false };
+    }
+    case "/fork": {
+      if (cmd.args.length > 1) throw new CommandError("usage: /fork [eventId]");
+      const at = cmd.args[0] ?? deps.session.branch().headEventId;
+      if (!at)
+        throw new CommandError("/fork: nothing to fork from (empty branch)");
+      // Validate before appending: unknown events must not touch the log.
+      if (!deps.session.eventById(at))
+        throw new CommandError(`/fork: unknown event ${at}`);
+      if (
+        !deps.session
+          .eventsOf(deps.session.currentBranchId)
+          .some((e) => e.id === at)
+      )
+        throw new CommandError(
+          `/fork: event ${at} is not on branch ${deps.session.currentBranchId}`,
+        );
+      const branch = await deps.session.forkBranch(at);
+      return { output: `forked ${branch.id} at ${at}`, quit: false };
+    }
+    case "/switch": {
+      if (cmd.args.length !== 1 || !cmd.args[0])
+        throw new CommandError("usage: /switch <branchId>");
+      const target = cmd.args[0];
+      // Validate before appending: unknown branches must not touch the log.
+      if (!deps.session.branches.has(target))
+        throw new CommandError(`/switch: unknown branch ${target}`);
+      await deps.session.switchBranch(target);
+      return { output: `on ${target}`, quit: false };
+    }
+    case "/savings": {
+      if (cmd.args.length > 0)
+        throw new CommandError("/savings takes no arguments");
+      const rows = await readLedger(deps.ledgerPath ?? "");
+      return { output: formatSavings(summarize(rows)), quit: false };
+    }
+    case "/theme": {
+      if (cmd.args.length > 1)
+        throw new CommandError("usage: /theme [auto|dark|light]");
+      const want = cmd.args[0];
+      if (want === undefined)
+        return { output: `theme ${deps.themeMode()}`, quit: false };
+      if (want !== "auto" && want !== "dark" && want !== "light")
+        throw new CommandError("usage: /theme [auto|dark|light]");
+      deps.setThemeMode(want);
+      return { output: `theme ${want}`, quit: false };
+    }
+    default:
+      throw new CommandError(`unknown command: ${cmd.name} (try /help)`);
+  }
+}

@@ -45,9 +45,14 @@ usage: arness [options] [prompt]
 
 options:
   -p, --print <text>    run one turn and print the answer, then exit
+      --tui             interactive inline TUI (default when stdio is a TTY)
       --dry-run         print the optimizer report and send no request
       --model <id>      model id (default: config)
       --base-url <url>  provider base URL (default: config)
+      --theme <mode>    single-run theme override: auto|dark|light
+      --print-theme     print {source,variant} + values and exit
+      --debug           TUI: show optimizer lines + full tool output
+      --no-ext          accept without effect (extensions are optional)
       --print-config    print resolved config as JSON and exit
       --savings         print optimizer totals from the ledger and exit
   -h, --help            show this help
@@ -56,9 +61,14 @@ options:
 
 export interface Cli {
   print?: string;
+  tui: boolean;
   dryRun: boolean;
   model?: string;
   baseUrl?: string;
+  theme?: string;
+  printTheme: boolean;
+  debug: boolean;
+  noExt: boolean;
   printConfig: boolean;
   savings: boolean;
   help: boolean;
@@ -73,9 +83,14 @@ export function parseCli(argv: string[]): Cli {
     strict: true,
     options: {
       print: { type: "string", short: "p" },
+      tui: { type: "boolean" },
       "dry-run": { type: "boolean" },
       model: { type: "string" },
       "base-url": { type: "string" },
+      theme: { type: "string" },
+      "print-theme": { type: "boolean" },
+      debug: { type: "boolean" },
+      "no-ext": { type: "boolean" },
       "print-config": { type: "boolean" },
       savings: { type: "boolean" },
       help: { type: "boolean", short: "h" },
@@ -85,9 +100,14 @@ export function parseCli(argv: string[]): Cli {
   const v = parsed.values;
   return {
     ...(typeof v.print === "string" ? { print: v.print } : {}),
+    tui: v.tui === true,
     dryRun: v["dry-run"] === true,
     ...(typeof v.model === "string" ? { model: v.model } : {}),
     ...(typeof v["base-url"] === "string" ? { baseUrl: v["base-url"] } : {}),
+    ...(typeof v.theme === "string" ? { theme: v.theme } : {}),
+    printTheme: v["print-theme"] === true,
+    debug: v.debug === true,
+    noExt: v["no-ext"] === true,
     printConfig: v["print-config"] === true,
     savings: v.savings === true,
     help: v.help === true,
@@ -156,23 +176,82 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (cli.model) cfg.model = cli.model;
   if (cli.baseUrl) cfg.baseUrl = cli.baseUrl;
+  if (cli.theme !== undefined) {
+    if (cli.theme !== "auto" && cli.theme !== "dark" && cli.theme !== "light") {
+      console.error("arness: --theme must be auto|dark|light");
+      return 2;
+    }
+    cfg.theme.mode = cli.theme;
+  }
 
   if (cli.printConfig) {
     console.log(JSON.stringify(cfg, null, 2));
     return 0;
   }
 
+  if (cli.printTheme) return printTheme(cfg);
+
   const prompt = cli.print ?? cli.positionals.join(" ").trim();
+  // --tui, or the default when stdio is a TTY and no print prompt was given.
+  // A piped stdin/stdout with --tui falls back to print mode.
+  const wantTui =
+    !cli.dryRun &&
+    (cli.tui ||
+      (cli.print === undefined &&
+        prompt === "" &&
+        process.stdin.isTTY === true &&
+        process.stdout.isTTY === true));
+  if (wantTui) {
+    if (process.stdin.isTTY !== true || process.stdout.isTTY !== true)
+      console.error("arness: --tui needs a TTY; falling back to print mode");
+    else return runTui(cfg, cli);
+  }
   if (prompt === "" && !cli.dryRun) {
     if (cli.savings) return printSavings(cfg);
     console.error(USAGE.trimEnd());
     console.error(
-      "arness: interactive TUI is the next wave; pass -p <prompt> for print mode",
+      "arness: pass -p <prompt> for print mode, or run in a TTY for the TUI",
     );
     return 2;
   }
 
   return runPrint(cfg, cli, prompt);
+}
+
+async function printTheme(cfg: ArnessConfig): Promise<number> {
+  const { loadTheme } = await import("./tui/theme.ts");
+  const loaded = await loadTheme({ mode: cfg.theme.mode });
+  console.log(
+    JSON.stringify({ source: loaded.source, variant: loaded.variant }),
+  );
+  for (const [k, v] of Object.entries(loaded.theme)) console.log(`${k} ${v}`);
+  return 0;
+}
+
+async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
+  const { startTui } = await import("./tui/tui.ts");
+  const limits = resolveLimits(cfg.model, cfg.modelLimits);
+  const session = await openSession({
+    dir: sessionDir(cfg.stateDir, cfg.cwd),
+    cwd: cfg.cwd,
+  });
+  const registry = buildRegistry();
+  return startTui(
+    {
+      session,
+      provider: createOpenAIProvider({
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+      }),
+      registry,
+      config: cfg,
+      ledgerPath: ledgerPath(cfg.stateDir),
+      systemPrompt: DEFAULT_SYSTEM_PROMPT,
+      contextWindow: limits.contextWindow,
+      themeMode: cfg.theme.mode,
+    },
+    { debug: cli.debug, verbose: cli.debug },
+  );
 }
 
 async function printSavings(cfg: ArnessConfig): Promise<number> {
