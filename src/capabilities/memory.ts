@@ -131,8 +131,8 @@ export function parseStore(text: string, target: MemoryTarget): MemoryEntry[] {
   return entries;
 }
 
-/** Render the store file. Untitled entries render bare, so a file with no
- *  headings round-trips byte-for-byte through parse -> render. */
+/** Render the store file. Untitled entries render without a heading, so a file
+ *  someone typed by hand keeps its content through parse -> render. */
 export function renderStore(entries: readonly MemoryEntry[]): string {
   const blocks: string[] = [];
   for (const e of entries) {

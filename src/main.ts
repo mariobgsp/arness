@@ -510,6 +510,7 @@ async function runPrint(
     await stopSearchCapability(search);
     await stopLspServers(lsp);
     await stopMcpServers(mcp);
+    memory.stop();
     await session.appendEvent("user_message", { text: prompt });
     const { request, report } = buildRequest(
       session,

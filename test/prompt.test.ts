@@ -206,7 +206,9 @@ test("--dry-run (print mode) composes the assembled prompt, not the bare prose",
  * calls the same `composeSystemPrompt`/`skillReader` main.ts uses, and pipes
  * stdin at the real `startTui`.
  */
-async function tuiDriver(dump: string): Promise<{ script: string; root: string }> {
+async function tuiDriver(
+  dump: string,
+): Promise<{ script: string; root: string }> {
   const root = await mkdtemp(join(tmpdir(), "arness-prompt-tui-"));
   const script = join(root, "driver.ts");
   const q = (p: string): string => JSON.stringify(join(REPO, p));
@@ -243,7 +245,7 @@ async function tuiDriver(dump: string): Promise<{ script: string; root: string }
       `    return result;`,
       `  },`,
       `};`,
-      `const code = await startTui({ session, provider, registry: new ToolRegistry(), config: cfg, ledgerPath: join(root, "optimizer.jsonl"), systemPrompt, contextWindow: 1000, themeMode: "dark", readSkill: skillReader(skills) });`,
+      `const code = await startTui({ session, provider, registry: new ToolRegistry(), config: cfg, ledgerPath: join(root, "optimizer.jsonl"), systemPrompt, contextWindow: 1000, themeMode: "dark", readSkill: skillReader(skills), memoryReport: () => memory.report() });`,
       `process.exit(code);`,
       ``,
     ].join("\n"),
@@ -251,51 +253,106 @@ async function tuiDriver(dump: string): Promise<{ script: string; root: string }
   return { script, root };
 }
 
-test("TUI mode hands the loop the same composed prompt", async () => {
-  const dump = join(await mkdtemp(join(tmpdir(), "arness-prompt-dump-")), "system.txt");
+/**
+ * A driven TUI: spawn, wait for the banner (which is printed in the same tick
+ * as the keypress listener is attached, so nothing typed before it is dropped),
+ * then type. Piping a line in immediately is a race — the byte can land before
+ * the listener exists and is then simply gone.
+ */
+async function startDriver(dump: string): Promise<{
+  child: ReturnType<typeof spawn>;
+  waitFor: (marker: string, ms?: number) => Promise<boolean>;
+  type: (line: string) => void;
+  transcript: () => string;
+  kill: () => Promise<void>;
+}> {
   const { script } = await tuiDriver(dump);
-  const child = spawn(process.execPath, [script], { stdio: ["pipe", "pipe", "pipe"] });
-  let stdout = "";
-  child.stdout?.on("data", (c: unknown) => {
-    stdout += String(c);
+  const child = spawn(process.execPath, [script], {
+    stdio: ["pipe", "pipe", "pipe"],
   });
+  let out = "";
+  const waiters: Array<{ marker: string; fire: (ok: boolean) => void }> = [];
+  child.stdout?.on("data", (c: unknown) => {
+    out += String(c);
+    for (const w of [...waiters]) {
+      if (!out.includes(w.marker)) continue;
+      waiters.splice(waiters.indexOf(w), 1);
+      w.fire(true);
+    }
+  });
+  const waitFor = (marker: string, ms = 20_000): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (out.includes(marker)) return resolve(true);
+      const w = { marker, fire: resolve };
+      const timer = setTimeout(() => {
+        const i = waiters.indexOf(w);
+        if (i >= 0) waiters.splice(i, 1);
+        resolve(false);
+      }, ms);
+      waiters.push({
+        marker,
+        fire: (ok) => {
+          clearTimeout(timer);
+          resolve(ok);
+        },
+      });
+    });
+  assert.ok(await waitFor("Enter submits"), "the TUI banner never appeared");
+  return {
+    child,
+    waitFor,
+    type: (line: string) => child.stdin?.write(`${line}\n`),
+    transcript: () => out,
+    kill: async () => {
+      child.kill("SIGKILL");
+      await new Promise((resolve) => child.on("close", resolve));
+    },
+  };
+}
+
+test("TUI mode hands the loop the same composed prompt", async () => {
+  const dump = join(
+    await mkdtemp(join(tmpdir(), "arness-prompt-dump-")),
+    "system.txt",
+  );
+  const tui = await startDriver(dump);
+  tui.type("hello");
   const code: number = await new Promise((resolve, reject) => {
     const kill = setTimeout(() => {
-      child.kill("SIGKILL");
+      tui.child.kill("SIGKILL");
       reject(new Error("tui prompt dump timed out"));
     }, 30_000);
-    child.on("error", reject);
-    child.on("close", (c: number | null) => {
+    tui.child.on("error", reject);
+    tui.child.on("close", (c: number | null) => {
       clearTimeout(kill);
       resolve(c ?? -1);
     });
-    child.stdin?.write("hello\n");
   });
-  assert.equal(code, 0, `driver failed:\n${stdout}`);
+  assert.equal(code, 0);
   const system = JSON.parse(await readFile(dump, "utf8")) as string;
   assert.match(system, /## Skills \(\d+\)/);
   assert.ok(system.includes(`- ${SHIPPED}:`), "index carries the shipped name");
 });
 
 test("TUI mode: a real /skill <name> keypress prints the body", async () => {
-  const { script } = await tuiDriver("-");
-  const child = spawn(process.execPath, [script], { stdio: ["pipe", "pipe", "pipe"] });
-  let stdout = "";
-  const sawBody = new Promise<boolean>((resolve) => {
-    const deadline = setTimeout(() => resolve(false), 20_000);
-    child.stdout?.on("data", (c: unknown) => {
-      stdout += String(c);
-      if (stdout.includes(SHIPPED_MARKER)) {
-        clearTimeout(deadline);
-        resolve(true);
-      }
-    });
-  });
-  child.stdin?.write(`/skill ${SHIPPED}\n`);
-  const ok = await sawBody;
-  child.kill("SIGKILL");
-  await new Promise((resolve) => child.on("close", resolve));
-  assert.ok(!stdout.includes("no skills loaded"), stdout);
-  assert.ok(!stdout.includes("unknown skill"), stdout);
-  assert.ok(ok, `the body never reached the transcript:\n${stdout}`);
+  const tui = await startDriver("-");
+  tui.type(`/skill ${SHIPPED}`);
+  const ok = await tui.waitFor(SHIPPED_MARKER);
+  await tui.kill();
+  const transcript = tui.transcript();
+  assert.ok(ok, `the body never reached the transcript:\n${transcript}`);
+  assert.ok(!transcript.includes("no skills loaded"), transcript);
+  assert.ok(!transcript.includes("unknown skill"), transcript);
+});
+
+test("TUI mode: /memory reports the store and the budget", async () => {
+  const tui = await startDriver("-");
+  tui.type("/memory");
+  const ok = await tui.waitFor("injected block:");
+  await tui.kill();
+  const transcript = tui.transcript();
+  assert.ok(ok, `the report never reached the transcript:\n${transcript}`);
+  assert.ok(!transcript.includes("no memory store loaded"), transcript);
+  assert.match(transcript, /memory: \d+ fact/);
+  assert.match(transcript, /\/2200 chars/);
 });
