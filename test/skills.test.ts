@@ -217,7 +217,10 @@ test("the overflow line cannot misdirect an overlay skill into the seed root", a
   assert.ok(!last.includes(skillsSeedDir()), last);
   assert.ok(header.includes(`, ${overlay})`), header);
   assert.equal(await exists(join(overlay, "zzz-overlay", "SKILL.md")), true);
-  assert.equal(await exists(join(skillsSeedDir(), "zzz-overlay", "SKILL.md")), false);
+  assert.equal(
+    await exists(join(skillsSeedDir(), "zzz-overlay", "SKILL.md")),
+    false,
+  );
 });
 
 test("parse strips one pair of surrounding YAML quotes", () => {
