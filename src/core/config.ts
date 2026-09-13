@@ -233,6 +233,15 @@ function mergeFile(
           throw new ConfigError(
             `bad config ${path}: "mcp.servers["${server}"].timeoutMs" must be a number`,
           );
+        // NaN would become a 0ms instant timeout in setTimeout; negatives and
+        // Infinity are never what anyone meant. Hard error, like everything else here.
+        if (
+          timeoutMs !== null &&
+          (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
+        )
+          throw new ConfigError(
+            `bad config ${path}: "mcp.servers["${server}"].timeoutMs" must be a positive finite number`,
+          );
         const disabled = entry.disabled ?? false;
         if (typeof disabled !== "boolean")
           throw new ConfigError(

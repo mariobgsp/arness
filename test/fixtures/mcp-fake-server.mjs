@@ -129,7 +129,16 @@ stdin.on("data", (chunk) => {
 });
 
 function handle(msg) {
-  if (typeof msg?.method === "string") log(msg.method);
+  if (typeof msg?.method === "string") {
+    log(msg.method);
+    // The client must send the id it is cancelling; log it so tests can prove
+    // the cancel names the right request instead of merely existing.
+    if (
+      msg.method === "notifications/cancelled" &&
+      typeof msg?.params?.requestId === "number"
+    )
+      log(`cancelled-request:${msg.params.requestId}`);
+  }
   if (msg.method === "notifications/initialized") return; // no reply
   if (msg.id === undefined || msg.id === null) return;
   const id = msg.id;

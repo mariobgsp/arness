@@ -53,6 +53,17 @@ class TimeoutError extends Error {
   }
 }
 
+/**
+ * A user abort is not a timeout: it must never wear the timeout's message or
+ * its elapsed value, or the transcript sends the operator debugging the server
+ * instead of the interrupt.
+ */
+class AbortedError extends Error {
+  constructor() {
+    super("aborted");
+  }
+}
+
 class UnavailableError extends Error {
   constructor(reason: string) {
     super(reason);
@@ -235,11 +246,15 @@ function writeLine(st: McpServerState, obj: unknown): boolean {
 }
 
 /** Fire-and-forget: a failed cancel write is dropped, never thrown. */
-function sendCancelled(st: McpServerState, id: number): void {
+function sendCancelled(
+  st: McpServerState,
+  id: number,
+  reason: "timeout" | "aborted" = "timeout",
+): void {
   writeLine(st, {
     jsonrpc: "2.0",
     method: "notifications/cancelled",
-    params: { requestId: id, reason: "timeout" },
+    params: { requestId: id, reason },
   });
 }
 
@@ -249,8 +264,20 @@ function settleTimeout(st: McpServerState, id: number, ms: number): void {
   st.pending.delete(id);
   dropAbort(p);
   clearTimeout(p.timer);
-  if (p.cancelOnTimeout) sendCancelled(st, id);
+  if (p.cancelOnTimeout) sendCancelled(st, id, "timeout");
   p.reject(new TimeoutError(ms));
+}
+
+/** Abort is its own settle path: the cancel is legitimate (the request WAS sent),
+ *  but the rejection must not masquerade as a timeout. */
+function settleAbort(st: McpServerState, id: number): void {
+  const p = st.pending.get(id);
+  if (!p) return;
+  st.pending.delete(id);
+  dropAbort(p);
+  clearTimeout(p.timer);
+  if (p.cancelOnTimeout) sendCancelled(st, id, "aborted");
+  p.reject(new AbortedError());
 }
 
 function failAllPending(st: McpServerState, err: Error): void {
@@ -275,6 +302,10 @@ function sendRequest(
   if (st.dead) return Promise.reject(new UnavailableError(st.dead));
   if (st.pending.size >= MAX_PENDING)
     return Promise.reject(new Error("too many pending requests"));
+  // Already aborted: reject before allocating an id or sending anything. The old
+  // code consumed an id and fired a cancel for a request the server never saw,
+  // and reported a full-timeout message after 0ms elapsed.
+  if (opts.signal?.aborted) return Promise.reject(new AbortedError());
   const id = st.nextId++;
   const entry: Pending = {
     resolve: () => {},
@@ -290,12 +321,8 @@ function sendRequest(
   // timeout/cancel path rejects, the late response is ignored by id.
   promise.catch(() => {});
   const signal = opts.signal;
-  if (signal?.aborted) {
-    sendCancelled(st, id);
-    return Promise.reject(new TimeoutError(timeoutMs));
-  }
   if (signal) {
-    const onAbort = (): void => settleTimeout(st, id, timeoutMs);
+    const onAbort = (): void => settleAbort(st, id);
     entry.signal = signal;
     entry.onAbort = onAbort;
     signal.addEventListener("abort", onAbort, { once: true });
@@ -350,7 +377,11 @@ function handleLine(
       st.badLines = 0;
       if (msg.method === "notifications/tools/list_changed")
         void relist(st, registry);
+      return;
     }
+    // No id and no method ({}, {result:...}): neither a response nor a
+    // notification. Ignored, but counted — a hostile stream of these must die.
+    protocolStrike(st, registry);
     return;
   }
   if (typeof msg.id !== "number") {
@@ -378,6 +409,16 @@ function markDead(
   void registry;
   if (st.dead) return;
   st.dead = reason;
+  // A dead server must not keep timers or exit handlers: ten dead servers meant
+  // ten live intervals and ten SIGKILLs against unrelated objects at exit.
+  if (st.pingTimer) {
+    clearInterval(st.pingTimer);
+    st.pingTimer = null;
+  }
+  if (st.onExit) {
+    process.removeListener("exit", st.onExit);
+    st.onExit = null;
+  }
   failAllPending(st, new UnavailableError(reason));
   // Tools stay registered but answer unavailable: the run closure reads
   // `st.dead` at call time, so the registry needs no removal path for death.
@@ -501,8 +542,6 @@ function syncTools(
   }
   for (const gone of owned) {
     registry.unregister(gone); // re-list removes only this server's tools
-    const i = next.indexOf(gone);
-    if (i >= 0) next.splice(i, 1);
   }
   st.tools = next;
 }
@@ -545,20 +584,17 @@ async function callRemote(
       ms,
       { cancelOnTimeout: true, ...(ctx.signal ? { signal: ctx.signal } : {}) },
     );
-    if (isRecord(msg.error) && typeof msg.error.code === "number") {
-      const code = msg.error.code as number;
-      if (code === -32601 || code === -32602 || code === -32603)
-        return {
-          ok: false,
-          output: `mcp ${name} failed: ${errorText(msg.error)}`,
-        };
+    // Any error envelope fails the call — including one with no numeric code.
+    // The old guard demanded a number and fell through to ok:true on empty output.
+    if (isRecord(msg.error))
       return {
         ok: false,
         output: `mcp ${name} failed: ${errorText(msg.error)}`,
       };
-    }
     return toOutcome(isRecord(msg.result) ? msg.result : {});
   } catch (err) {
+    if (err instanceof AbortedError)
+      return { ok: false, output: `mcp ${name} aborted` };
     if (err instanceof TimeoutError)
       return {
         ok: false,
@@ -746,6 +782,16 @@ async function stopOne(st: McpServerState): Promise<void> {
     child.unref();
   } catch {
     // already reaped
+  }
+  // The handle listeners are not enough: the stdout/stderr data closures from
+  // attach hold the killed-server state for the session, and a half-killed child
+  // that keeps stderr open would keep appending to its buffer.
+  child.stdout?.removeAllListeners();
+  child.stderr?.removeAllListeners();
+  try {
+    child.stdin?.destroy();
+  } catch {
+    // already closed
   }
   child.removeAllListeners();
   if (!st.dead) st.dead = "stopped";

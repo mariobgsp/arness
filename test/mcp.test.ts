@@ -57,6 +57,32 @@ function childAlive(pid: number | undefined): boolean {
   }
 }
 
+/**
+ * The client resolves outcomes without waiting for the server to process its
+ * own messages, so asserting on the fixture log needs a deadline, not a bare
+ * read: the cancel is in the pipe before the outcome lands, but not yet in the
+ * file. Throws on timeout, so reaching the next line IS the assertion.
+ */
+async function waitForLog(
+  log: string,
+  pred: (text: string) => boolean,
+  timeoutMs = 2_000,
+): Promise<string> {
+  const started = Date.now();
+  for (;;) {
+    let text = "";
+    try {
+      text = await readFile(log, "utf8");
+    } catch {
+      text = "";
+    }
+    if (pred(text)) return text;
+    if (Date.now() - started > timeoutMs)
+      throw new Error(`log never satisfied predicate within ${timeoutMs}ms`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 test("framing: one compact JSON object plus newline per message", async () => {
   const child = spawn(process.execPath, [FIXTURE], {
     stdio: ["pipe", "pipe", "inherit"],
@@ -218,8 +244,18 @@ test("content fold: mixed blocks, isError, structuredContent, unknown shapes", (
 });
 
 test("timeout races the response: ok:false wording + cancelled, session alive", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "arness-mcp-"));
+  const log = join(dir, "methods.log");
   const registry = new ToolRegistry();
-  const mgr = await start(registry, ["--hang"], 200);
+  const cfg = serverArgs(["--hang"]);
+  const mgr = await startMcpServers(
+    {
+      servers: {
+        memory: { ...cfg, timeoutMs: 200, env: { MCP_FAKE_LOG: log } },
+      },
+    },
+    registry,
+  );
   try {
     const outcome = await registry.run(
       "memory.add",
@@ -230,6 +266,21 @@ test("timeout races the response: ok:false wording + cancelled, session alive", 
       ok: false,
       output: "mcp memory.add timed out after 200ms (cancelled)",
     });
+    // The cancel must actually be sent, naming the timed-out request — gutting
+    // sendCancelled used to leave this test green. The fixture logs the method
+    // line plus a cancelled-request:<id> line; both must be present.
+    const logged = await waitForLog(log, (t) =>
+      t.split("\n").some((l) => l.startsWith("cancelled-request:")),
+    );
+    assert.ok(
+      logged.includes("notifications/cancelled"),
+      "the cancel notification itself must be sent",
+    );
+    const cancelled = logged
+      .split("\n")
+      .filter((l) => l.startsWith("cancelled-request:"));
+    assert.equal(cancelled.length, 1, "exactly one cancel, for this call");
+    assert.match(cancelled[0] ?? "", /^cancelled-request:\d+$/);
     // dead stays usable for siblings: server alive, cap intact
     assert.equal(mgr.servers[0]?.dead, null);
   } finally {
@@ -260,11 +311,25 @@ test("late responses are ignored by id and cannot resolve a later call", async (
   }
 });
 
-test("abort signal cancels the call like a timeout", async () => {
+test("abort signal cancels fast with an abort message, not a timeout", async () => {
+  // Previously this asserted the timeout wording after a 10s wait, so gutting
+  // the signal wiring passed — slower. Now it must be instant, say aborted,
+  // and still send the cancel for the in-flight request.
+  const dir = await mkdtemp(join(tmpdir(), "arness-mcp-"));
+  const log = join(dir, "methods.log");
   const registry = new ToolRegistry();
-  const mgr = await start(registry, ["--hang"], 10_000);
+  const cfg = serverArgs(["--hang"]);
+  const mgr = await startMcpServers(
+    {
+      servers: {
+        memory: { ...cfg, timeoutMs: 10_000, env: { MCP_FAKE_LOG: log } },
+      },
+    },
+    registry,
+  );
   try {
     const controller = new AbortController();
+    const started = Date.now();
     const pending = registry.run(
       "memory.add",
       { a: 1, b: 1 },
@@ -272,8 +337,17 @@ test("abort signal cancels the call like a timeout", async () => {
     );
     controller.abort();
     const outcome = await pending;
+    const elapsed = Date.now() - started;
     assert.equal(outcome.ok, false);
-    assert.match(outcome.output, /timed out after 10000ms \(cancelled\)/);
+    assert.equal(outcome.output, "mcp memory.add aborted");
+    assert.ok(elapsed < 2_000, `abort must be instant, took ${elapsed}ms`);
+    const logged = await waitForLog(log, (t) =>
+      t.split("\n").some((l) => l.startsWith("cancelled-request:")),
+    );
+    assert.ok(
+      logged.includes("notifications/cancelled"),
+      "abort still cancels the in-flight request server-side",
+    );
   } finally {
     await stopMcpServers(mgr);
   }

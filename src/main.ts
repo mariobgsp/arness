@@ -237,8 +237,11 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
     cwd: cfg.cwd,
   });
   const registry = buildRegistry();
-  const mcp = await startMcpServers(cfg.mcp, registry);
+  // Acquired inside the try: if a future edit lets startMcpServers throw after
+  // server 1 spawned, the finally still stops it instead of orphaning it.
+  let mcp: Awaited<ReturnType<typeof startMcpServers>> | undefined;
   try {
+    mcp = await startMcpServers(cfg.mcp, registry);
     return await startTui(
       {
         session,
@@ -256,7 +259,7 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
       { debug: cli.debug, verbose: cli.debug },
     );
   } finally {
-    await stopMcpServers(mcp);
+    if (mcp !== undefined) await stopMcpServers(mcp);
   }
 }
 
