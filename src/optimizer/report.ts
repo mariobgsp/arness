@@ -38,6 +38,16 @@ export interface LedgerRow {
     failOpen: number;
   };
   stablePrefixHash: string;
+  /** sha256 of the system content: the head that must stay stable per branch. */
+  systemHash: string;
+  /** Previous turn's cache read on this branch, for miss detection. */
+  prevCachedRead: number | null;
+  /** Tokens this turn that were NOT served from cache: `input - cachedRead`. */
+  missedTokens: number;
+  /** Of those, how many were cached last turn and were not this turn. */
+  rereadTokens: number;
+  /** True when this turn's cache behaviour was unexpected (see detectCacheMiss). */
+  cacheMiss: boolean;
   bodyHash: string;
   ttftMs: number | null;
   tokPerSec: number | null;
@@ -82,6 +92,8 @@ export interface LedgerRowArgs {
   usage: TurnUsage;
   sessionId: string;
   branchId: string;
+  prevCachedRead?: number | null;
+  cacheMiss?: boolean;
   aborted?: boolean;
   ts?: string;
 }
@@ -105,6 +117,14 @@ export function ledgerRow(args: LedgerRowArgs): LedgerRow {
     stages: report.stages,
     rtk: report.rtk,
     stablePrefixHash: report.stablePrefixHash,
+    systemHash: report.systemHash,
+    prevCachedRead: args.prevCachedRead ?? null,
+    missedTokens: Math.max(0, usage.input - usage.cachedRead),
+    rereadTokens:
+      args.prevCachedRead === undefined || args.prevCachedRead === null
+        ? 0
+        : Math.max(0, args.prevCachedRead - usage.cachedRead),
+    cacheMiss: args.cacheMiss ?? false,
     bodyHash: report.bodyHash,
     ttftMs: usage.ttftMs,
     tokPerSec: usage.tokPerSec,
@@ -160,6 +180,12 @@ export interface SavingsSummary {
   rtkSavedPct: number;
   rtkFailOpen: number;
   cacheHitRatio: number;
+  /** Uncached prompt tokens across the range: the cache's total miss cost. */
+  missedTokens: number;
+  /** Of those, tokens that were previously cached and had to be re-read. */
+  rereadTokens: number;
+  /** Turns whose cache behaviour was unexpected (not counting cold starts). */
+  cacheMisses: number;
   /** port of the net gauge: reads are worth 0.9, writes cost 0.25 */
   netCacheGauge: number;
   /** Repeated request bodies: same session, close enough in time to coalesce. */
@@ -176,6 +202,93 @@ export interface SummarizeOptions {
   /** Restrict to one session. Set by callers that report one session. */
   sessionId?: string;
   windowMs?: number;
+}
+
+/** Why a turn's cache looked wrong, and how many tokens it cost. */
+export interface CacheNotice {
+  kind: "head_changed" | "evicted";
+  /** Everything not served from cache this turn: `input - cachedRead`. */
+  missedTokens: number;
+  /** The part of that which had been cached last turn: the actual regression. */
+  rereadTokens: number;
+  /** What was still served from cache. */
+  hitTokens: number;
+  message: string;
+}
+
+/**
+ * Decide whether a turn's prompt cache behaved unexpectedly, and price it.
+ *
+ * Within a branch the cacheable prefix only ever grows, so `cachedRead` must never
+ * fall. Two things break that, and they need different fixes:
+ *
+ *  - the system head changed, which invalidates everything behind it (our bug), or
+ *  - it was evicted, which is the provider's TTL (not our bug, but worth seeing).
+ *
+ * A first turn on a branch is a cold start and explains itself, so it never notifies.
+ * The numbers are the point: "cache missed" is not actionable, "4,082 tokens re-read" is.
+ */
+export function detectCacheMiss(
+  prev: LedgerRow | null,
+  row: LedgerRow,
+): CacheNotice | null {
+  if (prev === null || row.aborted || row.input <= 0) return null;
+  const missedTokens = Math.max(0, row.input - row.cachedRead);
+  const rereadTokens = Math.max(0, prev.cachedRead - row.cachedRead);
+  const hitTokens = row.cachedRead;
+  const pct = Math.round((row.cachedRead / row.input) * 100);
+
+  if (prev.systemHash !== "" && row.systemHash !== prev.systemHash)
+    return {
+      kind: "head_changed",
+      missedTokens,
+      rereadTokens,
+      hitTokens,
+      message: `cache break: the system head changed, so everything behind it missed — ${formatCount(missedTokens)} tokens uncached of ${formatCount(row.input)} (${pct}% hit). Something volatile reached the system prompt.`,
+    };
+
+  if (rereadTokens > 0)
+    return {
+      kind: "evicted",
+      missedTokens,
+      rereadTokens,
+      hitTokens,
+      message: `cache miss: ${formatCount(rereadTokens)} tokens that were cached last turn were re-read — ${formatCount(missedTokens)} uncached of ${formatCount(row.input)} (${pct}% hit). The head is unchanged, so the prefix was evicted (provider TTL) or the request differed outside it.`,
+    };
+  return null;
+}
+
+/**
+ * One ledger read per turn: the clamp's calibration AND this branch's previous row,
+ * so cache-miss detection costs no extra I/O.
+ */
+export async function ledgerSignals(
+  path: string | undefined,
+  sessionId: string,
+  branchId: string,
+): Promise<{ ratio: number; previous: LedgerRow | null }> {
+  if (!path) return { ratio: DEFAULT_ESTIMATE_RATIO, previous: null };
+  let rows: LedgerRow[];
+  try {
+    rows = await readLedger(path);
+  } catch {
+    return { ratio: DEFAULT_ESTIMATE_RATIO, previous: null };
+  }
+  let est = 0;
+  let input = 0;
+  for (const row of rows) {
+    if (row.input > 0 && row.estInput > 0) {
+      est += row.estInput;
+      input += row.input;
+    }
+  }
+  let previous: LedgerRow | null = null;
+  for (const row of rows)
+    if (row.sessionId === sessionId && row.branchId === branchId) previous = row;
+  return {
+    ratio: input > 0 ? est / input : DEFAULT_ESTIMATE_RATIO,
+    previous,
+  };
 }
 
 export function summarize(
@@ -199,6 +312,9 @@ export function summarize(
     netCacheGauge: 0,
     repeatBodies: 0,
     repeatInputTokens: 0,
+    missedTokens: 0,
+    rereadTokens: 0,
+    cacheMisses: 0,
     aborted: 0,
   };
   const windowMs = opts.windowMs ?? REPEAT_WINDOW_MS;
@@ -214,6 +330,9 @@ export function summarize(
     s.reasoning += row.reasoning;
     s.cachedRead += row.cachedRead;
     s.cacheWrite += row.cacheWrite;
+    s.missedTokens += row.missedTokens ?? Math.max(0, row.input - row.cachedRead);
+    s.rereadTokens += row.rereadTokens ?? 0;
+    if (row.cacheMiss) s.cacheMisses += 1;
     s.rtkBytesBefore += row.rtk?.bytesBefore ?? 0;
     s.rtkBytesAfter += row.rtk?.bytesAfter ?? 0;
     s.rtkFailOpen += row.rtk?.failOpen ?? 0;
@@ -262,6 +381,7 @@ export function formatSavings(s: SavingsSummary): string {
     `turns          ${s.turns}${s.aborted > 0 ? ` (${s.aborted} aborted)` : ""}`,
     `tokens         ${formatCount(s.input)} in · ${formatCount(s.output)} out · ${formatCount(s.reasoning)} reasoning`,
     `cache          ${formatCount(s.cachedRead)} read · ${formatCount(s.cacheWrite)} write · hit ${(s.cacheHitRatio * 100).toFixed(1)}% · gauge ${s.netCacheGauge}`,
+    `cache missed   ${formatCount(s.missedTokens)} uncached · ${formatCount(s.rereadTokens)} re-read · ${s.cacheMisses} unexpected ${s.cacheMisses === 1 ? "miss" : "misses"} of ${s.turns} turns`,
     `estimate       ${formatCount(s.estInput)} est / ${formatCount(s.input)} actual = ${s.estimateRatio}x`,
     `rtk            -${s.rtkSavedPct}% of ${formatCount(s.rtkBytesBefore)} bytes · ${s.rtkFailOpen} fail-open`,
     `repeats        ${s.repeatBodies} repeated bodies in-session · ${formatCount(s.repeatInputTokens)} tokens (repeats, not coalescible duplicates)`,

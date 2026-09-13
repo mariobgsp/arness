@@ -30,8 +30,9 @@ import {
 } from "../optimizer/index.ts";
 import {
   appendLedger,
-  calibrationRatio,
+  detectCacheMiss,
   ledgerRow,
+  ledgerSignals,
   type LedgerRow,
 } from "../optimizer/report.ts";
 import type { ToolContext, ToolRegistry } from "../tools/registry.ts";
@@ -51,6 +52,7 @@ export type LoopEvent =
       ledger: LedgerRow | null;
     }
   | { type: "aborted"; reason: string }
+  | { type: "notice"; kind: string; message: string }
   | { type: "error"; message: string };
 
 export interface LoopDeps {
@@ -129,8 +131,15 @@ export async function runTurn(
   emit({ type: "turn_start", input });
   await deps.session.appendEvent("user_message", { text: input });
   // Once per turn, not per step: the ledger only grows at the end of a step, so
-  // the request stays byte-identical across the steps of one turn.
-  const estimateRatio = await calibrationRatio(deps.ledgerPath);
+  // the request stays byte-identical across the steps of one turn. The same read
+  // also yields this branch's previous row, so cache-miss detection is free.
+  const signals = await ledgerSignals(
+    deps.ledgerPath,
+    deps.session.id,
+    deps.session.currentBranchId,
+  );
+  const estimateRatio = signals.ratio;
+  let previousRow: LedgerRow | null = signals.previous;
 
   try {
     for (let step = 1; step <= maxSteps; step += 1) {
@@ -316,8 +325,14 @@ export async function runTurn(
         usage,
         sessionId: deps.session.id,
         branchId: deps.session.currentBranchId,
+        prevCachedRead: previousRow?.cachedRead ?? null,
         aborted: streamed.aborted || deps.signal?.aborted === true,
       });
+      // Priced before anything is written, so the row on disk is self-describing:
+      // the ledger always records the miss and its token cost, whether or not the
+      // notice is enabled. Only the talking is configurable.
+      const notice = detectCacheMiss(previousRow, row);
+      if (notice) row.cacheMiss = true;
       if (deps.ledgerPath) {
         try {
           await appendLedger(row, deps.ledgerPath);
@@ -330,6 +345,9 @@ export async function runTurn(
       }
       totals = addUsage(totals, usage);
       emit({ type: "usage", usage, totals, ledger: row });
+      if (notice && deps.config.notices.cacheMiss)
+        emit({ type: "notice", kind: notice.kind, message: notice.message });
+      previousRow = row;
 
       if (streamed.aborted || deps.signal?.aborted === true) {
         aborted = true;

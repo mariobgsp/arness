@@ -75,6 +75,9 @@ export interface RequestReport {
     bytesBefore: number;
     bytesAfter: number;
   };
+  /** sha256 of the system content — the cacheable head. It must not change within
+   *  a branch: if it does, every cached token behind it is invalidated. */
+  systemHash: string;
   /** sha256 of the optimized message array. Compare slices for fork equality. */
   stablePrefixHash: string;
   /** sha256 of the request body shape; the ledger counts duplicate bodies. */
@@ -308,6 +311,12 @@ export function buildRequest(
       cacheBreakpoints,
       stages,
       rtk,
+      systemHash: sha256(
+        msgs
+          .filter((m) => m.role === "system")
+          .map((m) => m.content)
+          .join("\n"),
+      ),
       stablePrefixHash: stablePrefixHash(msgs),
       bodyHash: requestBodyHash(request),
     },

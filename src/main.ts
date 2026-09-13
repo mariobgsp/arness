@@ -300,6 +300,11 @@ async function runPrint(
           case "usage":
             lastRow = event.ledger;
             break;
+          case "notice":
+            // In the transcript, with the token counts attached: a bare "cache
+            // miss" is not actionable, "4,082 tokens re-read" is.
+            out.push(`\n! ${event.message}\n`);
+            break;
           default:
             break;
         }

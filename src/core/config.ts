@@ -39,11 +39,18 @@ export interface ArnessConfig {
   /** Explicit output cap; the clamp still applies. */
   maxTokens: number | null;
   optimizer: OptimizerConfig;
+  notices: NoticesConfig;
   /** model-id pattern (substring, `*` wildcard) -> limits. First match wins. */
   modelLimits: Record<string, ModelLimits>;
   configDir: string;
   stateDir: string;
   cwd: string;
+}
+
+/** In-transcript notices. Each one costs a line and buys a diagnosis. */
+export interface NoticesConfig {
+  /** Say so when a turn's prompt cache misses unexpectedly. */
+  cacheMiss: boolean;
 }
 
 export class ConfigError extends Error {}
@@ -61,6 +68,7 @@ const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
     maxTokensFloor: 1024,
     reserveTokens: 32_000,
   },
+  notices: { cacheMiss: true },
   modelLimits: {
     "*claude*": { contextWindow: 1_000_000, maxOutputTokens: 64_000 },
     "*deepseek*": { contextWindow: 1_048_576, maxOutputTokens: 384_000 },
@@ -104,6 +112,7 @@ function mergeFile(
   const out: ArnessConfig = {
     ...base,
     optimizer: { ...base.optimizer },
+    notices: { ...base.notices },
     modelLimits: { ...base.modelLimits },
   };
   const str = (key: "model" | "provider" | "baseUrl" | "apiKey"): void => {
@@ -137,6 +146,12 @@ function mergeFile(
     if (typeof o.reserveTokens === "number")
       out.optimizer.reserveTokens = o.reserveTokens;
   }
+  if (raw.notices !== undefined) {
+    if (!isRecord(raw.notices))
+      throw new ConfigError(`bad config ${path}: "notices" must be an object`);
+    if (typeof raw.notices.cacheMiss === "boolean")
+      out.notices.cacheMiss = raw.notices.cacheMiss;
+  }
   if (raw.modelLimits !== undefined) {
     if (!isRecord(raw.modelLimits))
       throw new ConfigError(
@@ -165,7 +180,11 @@ function applyEnv(
   base: ArnessConfig,
   env: Record<string, string | undefined>,
 ): ArnessConfig {
-  const out: ArnessConfig = { ...base, optimizer: { ...base.optimizer } };
+  const out: ArnessConfig = {
+    ...base,
+    optimizer: { ...base.optimizer },
+    notices: { ...base.notices },
+  };
   if (env.ARNESS_MODEL) out.model = env.ARNESS_MODEL;
   if (env.ARNESS_PROVIDER) out.provider = env.ARNESS_PROVIDER;
   if (env.ARNESS_BASE_URL) out.baseUrl = env.ARNESS_BASE_URL;
@@ -196,6 +215,7 @@ export async function loadConfig(
   let cfg: ArnessConfig = {
     ...DEFAULTS,
     optimizer: { ...DEFAULTS.optimizer },
+    notices: { ...DEFAULTS.notices },
     modelLimits: { ...DEFAULTS.modelLimits },
     ...dirs,
     cwd,
