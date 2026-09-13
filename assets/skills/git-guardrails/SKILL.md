@@ -1,6 +1,6 @@
 ---
 name: git-guardrails
-description: Install a tool-call veto that blocks dangerous git commands (push, reset --hard, clean -f, branch -D, checkout .) before they run. Use when the user wants to prevent destructive git operations or add git safety guardrails.
+description: Use when the user wants to prevent destructive git operations or add git safety guardrails. Install a tool-call veto that blocks dangerous git commands (push, reset --hard, clean -f, branch -D, checkout .) before they run.
 ---
 
 # Git Guardrails

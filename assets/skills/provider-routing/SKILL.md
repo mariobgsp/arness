@@ -1,6 +1,6 @@
 ---
 name: provider-routing
-description: Which model and base URL a run talks to, where that comes from, and how to point it elsewhere. Use when a run talks to the wrong model or endpoint, a model reports the wrong context window, or keys and routes need auditing.
+description: Use when a run talks to the wrong model or endpoint, a model reports the wrong context window, or keys and routes need auditing. Which model and base URL a run talks to, where that comes from, and how to point it elsewhere.
 ---
 
 # Provider Routing

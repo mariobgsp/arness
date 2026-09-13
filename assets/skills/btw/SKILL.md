@@ -1,6 +1,6 @@
 ---
 name: btw
-description: Side-channel for off-track questions mid-work without interrupting the main task. Use when the user says "btw", asks project progress, status, recap, or any unrelated question while another task is in progress.
+description: Use when the user says "btw", asks project progress, status, recap, or any unrelated question while another task is in progress. Side-channel for off-track questions mid-work without interrupting the main task.
 ---
 
 # BTW — answer on the side, don't derail

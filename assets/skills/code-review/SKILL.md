@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: "Review the changes since a fixed point along two axes: Standards (repo coding standards) and Spec (the originating issue or spec). Use when the user wants to review a branch, a PR, work-in-progress changes, or asks to review since X."
+description: "Use when the user wants to review a branch, a PR, work-in-progress changes, or asks to review since X. Review the changes since a fixed point along two axes: Standards (repo coding standards) and Spec (the originating issue or spec)."
 slashOrig: [/setup-matt-pocock-skills]
 ---
 

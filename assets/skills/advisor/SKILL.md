@@ -1,6 +1,6 @@
 ---
 name: advisor
-description: Route advice, review, planning, and recon to role-overlay children (advisor, reviewer, planner, scout). Use when the user asks for a recommendation, second opinion, tradeoff analysis, code review, implementation plan, or codebase recon.
+description: Use when the user asks for a recommendation, second opinion, tradeoff analysis, code review, implementation plan, or codebase recon. Route advice, review, planning, and recon to role-overlay children (advisor, reviewer, planner, scout).
 ---
 
 # Advisor

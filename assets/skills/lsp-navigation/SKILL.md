@@ -1,6 +1,6 @@
 ---
 name: lsp-navigation
-description: Navigate code with LSP-backed definition and hover, and pull proactive diagnostics for one file or the whole workspace. Use as PRIMARY for code intelligence and type/error checks before builds, tests, or a grep-based hunt.
+description: Use as PRIMARY for code intelligence and type/error checks before builds, tests, or a grep-based hunt. Navigate code with LSP-backed definition and hover, and pull proactive diagnostics for one file or the whole workspace.
 ---
 
 # LSP Navigation and Diagnostics
