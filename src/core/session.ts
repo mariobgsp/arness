@@ -7,7 +7,7 @@
  * chain up to the fork point.
  */
 
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -116,7 +116,10 @@ export function replay(
 
 /** Branch content: this branch's own run plus its parent's chain up to the fork
  *  point. Branch-table controls (`fork`, `branch_switch`) stay in the raw log
- *  (`session.events`) and are not conversation content. */
+ *  (`session.events`) and are not conversation content.
+ *
+ *  A fork point that is not in the parent's chain cannot be materialized
+ *  faithfully. It is a loud error, never a silently wrong prefix. */
 function eventsOf(state: SessionState, branchId: string): Event[] {
   const branch = state.branches.get(branchId);
   if (!branch) return [];
@@ -124,7 +127,11 @@ function eventsOf(state: SessionState, branchId: string): Event[] {
   if (branch.forkedAtEventId && branch.parentBranchId) {
     const parentChain = eventsOf(state, branch.parentBranchId);
     const at = parentChain.findIndex((e) => e.id === branch.forkedAtEventId);
-    out.push(...(at >= 0 ? parentChain.slice(0, at + 1) : parentChain));
+    if (at < 0)
+      throw new Error(
+        `branch ${branch.id}: fork point ${branch.forkedAtEventId} is not on parent branch ${branch.parentBranchId}; its prefix cannot be materialized`,
+      );
+    out.push(...parentChain.slice(0, at + 1));
   }
   for (const e of state.events)
     if (e.branch === branchId && !isControlKind(e.kind)) out.push(e);
@@ -238,8 +245,14 @@ class SessionStore implements Session {
       seq: (last?.seq ?? 0) + 1,
       branch: state.currentBranchId,
     });
-    this.#queue = this.#queue.then(() =>
-      appendFile(this.path, `${JSON.stringify(event)}\n`, { mode: 0o600 }),
+    // One complete line, trailing newline included. Combined with the torn-tail
+    // repair at open, a resolved append is always a readable line.
+    const line = `${JSON.stringify(event)}\n`;
+    this.#queue = this.#queue.then(
+      () => appendFile(this.path, line, { mode: 0o600 }),
+      // A rejected queue must not poison the log for the rest of the process:
+      // the next append still runs (an ENOSPC/EACCES is reported to its caller).
+      () => appendFile(this.path, line, { mode: 0o600 }),
     );
     await this.#queue;
     state.events.push(event);
@@ -270,6 +283,13 @@ class SessionStore implements Session {
     const at = atEventId ?? parent.headEventId;
     if (!at) throw new Error("forkBranch: nothing to fork from (empty branch)");
     if (!this.eventById(at)) throw new Error(`forkBranch: unknown event ${at}`);
+    // The prefix of a fork is its parent's chain up to the fork point. An event
+    // from another branch is not in that chain, so forking there would produce a
+    // branch whose prefix cannot be materialized at all.
+    if (!this.eventsOf(parent.id).some((e) => e.id === at))
+      throw new Error(
+        `forkBranch: event ${at} is not on branch ${parent.id}; a fork point must be an ancestor of the branch`,
+      );
     const branchId = `b${newId()}`;
     await this.appendEvent("fork", {
       branchId,
@@ -297,6 +317,28 @@ export async function openSession(opts: OpenSessionOptions): Promise<Session> {
     );
   }
   const id = opts.id ?? path.match(/_([0-9a-f]+)\.jsonl$/)?.[1] ?? newId();
+  await repairTornTail(path);
   const state = replay(await readEvents(path), { id, path, cwd });
   return new SessionStore(state);
+}
+
+/**
+ * A crash mid-append leaves a partial line with no trailing newline. It does not
+ * parse, so the next append would fuse onto it: one invalid line, two events
+ * silently lost, and an acknowledged write that can never be read back.
+ *
+ * Move the torn bytes to a `.bak` sidecar and truncate back to the last newline,
+ * before any append. Salvage lives in the sidecar; the log stays pure JSONL.
+ */
+async function repairTornTail(path: string): Promise<void> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch {
+    return; // absent or unreadable: `readEvents` reports it
+  }
+  if (text === "" || text.endsWith("\n")) return;
+  const cut = text.lastIndexOf("\n") + 1;
+  await writeFile(`${path}.bak`, text.slice(cut), { mode: 0o600 });
+  await writeFile(path, text.slice(0, cut), { mode: 0o600 });
 }

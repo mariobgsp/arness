@@ -85,10 +85,14 @@ harness. Extensions exist for your additions, and for third-party integration la
    other application. Reimplementing the full token cascade is out of scope;
    `omarchy-theme-color --all` is the golden reference.
 9. **Optimizer scope = cache breakpoints + prefix stability + tool-output compression
-   - max_tokens clamp.** In-flight coalescing is **deferred on evidence**: the local
-   gateway ran for a long time without it and still left prompt caching disabled, so
-   the unbuilt feature was never the bottleneck. The ledger counts duplicate request
-   bodies; if it shows >=1% wasted tokens, adding coalescing is about ten lines.
+   - max_tokens clamp.** In-flight coalescing is **deferred**: the local gateway ran for
+   a long time without it and still left prompt caching disabled, so it was never the
+   bottleneck. The ledger's repeat-body count is deliberately scoped to one session and
+   a short time window, because only *concurrent* identical requests can be coalesced —
+   repeats across separate processes are sequential and coalescing them is impossible.
+   A first unscoped count looked like 27% wasted input and was measuring exactly those
+   sequential repeats, i.e. nothing coalescible. If an in-session, concurrent count ever
+   shows >=1% wasted tokens, adding coalescing is about ten lines.
 10. **Token accounting is core.** Live tokens/s, time-to-first-token, per-turn
     in/out/cache/reasoning, context-used %, and session totals are built in. Estimate
     from `chars/4` with a `~` marker until provider usage lands, then switch to real

@@ -8,6 +8,12 @@
  * Fail-open means exactly this: unless the result is STRICTLY smaller than the
  * input, the input comes back untouched with `changed:false` and
  * `bytesAfter === bytesBefore`.
+ *
+ * A former `collapse-long-paths` filter was deleted: it recomputed the token it
+ * claimed to compress and its only real mutation was `.replace("//", "/")`,
+ * which corrupts URLs and protocol-relative strings instead of shrinking them.
+ * The three filters here carry the measured reduction. Compression that damages
+ * content is worse than no compression.
  */
 
 export interface RtkResult {
@@ -23,14 +29,11 @@ export interface RtkOptions {
   /** Head/tail truncation only kicks in past head+tail lines. */
   head: number;
   tail: number;
-  /** Path-like tokens at least this long are candidates for collapsing. */
-  minPathLength: number;
 }
 
 export const RTK_DEFAULTS: RtkOptions = {
   head: 40,
   tail: 15,
-  minPathLength: 24,
 };
 
 function byteLength(text: string): number {
@@ -69,28 +72,6 @@ function headTail(text: string, opts: RtkOptions): string {
   ].join("\n");
 }
 
-/** Collapse repeated long path-like tokens after their first occurrence. */
-function collapseLongPaths(text: string, opts: RtkOptions): string {
-  const lines = text.split("\n");
-  const seen = new Set<string>();
-  return lines
-    .map((line) => {
-      const token = line.split(/[\s"']/, 1)[0] ?? "";
-      if (token.length < opts.minPathLength) return line;
-      if (!token.includes("/")) return line;
-      if (!seen.has(token)) {
-        seen.add(token);
-        return line;
-      }
-      const base = token.slice(token.lastIndexOf("/") + 1);
-      return `${line.slice(0, token.length - base.length)}${base}`.replace(
-        "//",
-        "/",
-      );
-    })
-    .join("\n");
-}
-
 const FILTERS: Array<{
   name: string;
   apply: (text: string, opts: RtkOptions) => string;
@@ -98,8 +79,10 @@ const FILTERS: Array<{
   { name: "strip-blank-lines", apply: (t) => stripBlankLines(t) },
   { name: "dedup-consecutive", apply: (t) => dedupConsecutive(t) },
   { name: "head-tail-truncate", apply: (t, o) => headTail(t, o) },
-  { name: "collapse-long-paths", apply: (t, o) => collapseLongPaths(t, o) },
 ];
+
+/** The filters that exist, for anything that reports what compression ships. */
+export const RTK_FILTER_NAMES: string[] = FILTERS.map((f) => f.name);
 
 export function compressToolResult(
   text: string,

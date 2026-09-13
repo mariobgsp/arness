@@ -26,7 +26,10 @@ export function createCoalescer(
   const interval = Math.max(0, options.minIntervalMs ?? 16);
   const now = options.now ?? (() => Date.now());
   const setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
-  const clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle));
+  const clearTimer =
+    options.clearTimer ??
+    ((handle: unknown) =>
+      clearTimeout(handle as Parameters<typeof clearTimeout>[0]));
 
   let buffer = "";
   let lastFlush = now();

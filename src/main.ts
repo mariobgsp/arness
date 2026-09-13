@@ -8,12 +8,13 @@
 import { parseArgs } from "node:util";
 
 import { loadConfig, resolveLimits, type ArnessConfig } from "./core/config.ts";
-import { runTurn, optimizeOptions } from "./core/loop.ts";
+import { runTurn, optimizeOptions, type TurnResult } from "./core/loop.ts";
 import { createCoalescer } from "./core/render.ts";
 import { openSession, sessionDir } from "./core/session.ts";
 import { formatCount, formatTotals, formatTurnLine } from "./core/tokens.ts";
 import { buildRequest, humanBytes } from "./optimizer/index.ts";
 import {
+  calibrationRatio,
   formatInline,
   formatSavings,
   ledgerPath,
@@ -111,7 +112,20 @@ export function buildRegistry(): ToolRegistry {
   return registry;
 }
 
+/**
+ * `arness -p "…" | head` closes stdout early. An unhandled EPIPE on stdout
+ * prints a stack trace and exits non-zero; a consumer that stopped reading is
+ * not a failure of this program, so leave quietly.
+ */
+function quietOnEpipe(): void {
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE") process.exit(0);
+    throw err;
+  });
+}
+
 export async function main(argv: string[]): Promise<number> {
+  quietOnEpipe();
   let cli: Cli;
   try {
     cli = parseCli(argv);
@@ -189,6 +203,8 @@ async function runPrint(
       session,
       session.currentBranchId,
       optimizeOptions(cfg, {
+        // the same calibration a real turn uses, so the printed clamp is honest
+        estimateRatio: await calibrationRatio(ledgerPath(cfg.stateDir)),
         systemPrompt: DEFAULT_SYSTEM_PROMPT,
         tools: registry.specs(),
       }),
@@ -207,6 +223,7 @@ async function runPrint(
     );
     console.log(`prefix hash  ${report.stablePrefixHash}`);
     console.log(`body hash    ${report.bodyHash}`);
+    if (report.refused) console.log(`refused      ${report.refused}`);
     console.log("stages");
     for (const stage of report.stages) {
       const delta =
@@ -249,7 +266,7 @@ async function runPrint(
   // captured from the loop's own events: the printer never re-reads the ledger
   let lastRow: LedgerRow | null = null;
 
-  const result = await runTurn(
+  const result = await runTurnWithCleanup(
     {
       provider: createOpenAIProvider({
         baseUrl: cfg.baseUrl,
@@ -289,11 +306,19 @@ async function runPrint(
       },
     },
     prompt,
+    () => {
+      // process-wide state: the printer and the SIGINT handler are cleaned up on
+      // the way out whatever the turn did
+      out.stop();
+      status.stop();
+      process.off("SIGINT", onSigint);
+    },
   );
 
-  out.stop();
-  status.stop();
-  process.off("SIGINT", onSigint);
+  if (result === null) {
+    console.error(`arness: ${failure}`);
+    return 1;
+  }
   if (process.stderr.isTTY && result.usage.estimated === false)
     process.stderr.write("\r\x1b[2K");
 
@@ -301,11 +326,36 @@ async function runPrint(
   console.error(`arness: ${formatTurnLine(result.usage)}`);
   console.error(`arness: ${formatTotals(result.totals)}`);
   console.error(`arness: session ${session.path}`);
+  if (result.error) {
+    console.error(`arness: ${result.error}`);
+    return 1;
+  }
   if (result.aborted) {
     console.error("arness: aborted (partial turn kept in the log)");
     return 130;
   }
   return 0;
+}
+
+/**
+ * One turn, with process-wide cleanup guaranteed. A turn that throws prints one
+ * line and exits non-zero; it never escapes as a stack trace and never skips
+ * the printer teardown.
+ */
+let failure = "";
+async function runTurnWithCleanup(
+  deps: Parameters<typeof runTurn>[0],
+  prompt: string,
+  cleanup: () => void,
+): Promise<TurnResult | null> {
+  try {
+    return await runTurn(deps, prompt);
+  } catch (err) {
+    failure = err instanceof Error ? err.message : String(err);
+    return null;
+  } finally {
+    cleanup();
+  }
 }
 
 process.exitCode = await main(process.argv.slice(2));

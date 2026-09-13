@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdtemp,
+  readFile,
+  readdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bashTool } from "../src/tools/bash.ts";
@@ -21,6 +28,33 @@ async function scratch(): Promise<ToolContext> {
   return { cwd };
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((done) => setTimeout(done, ms));
+}
+
+/** Alive *and* not a zombie: a killed process the init below has not reaped yet
+ *  is dead, and `kill(pid, 0)` alone cannot tell the difference. */
+async function alive(pid: number): Promise<boolean> {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  const stat = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
+  if (stat === "") return true;
+  const close = stat.lastIndexOf(")");
+  return stat.slice(close + 2, close + 3) !== "Z";
+}
+
+async function waitForFile(file: string): Promise<string> {
+  for (let i = 0; i < 400; i += 1) {
+    const text = await readFile(file, "utf8").catch(() => "");
+    if (text.trim() !== "") return text.trim();
+    await delay(25);
+  }
+  throw new Error(`file never appeared: ${file}`);
+}
+
 test("read: line numbers, offsets, and a clean failure on a missing file", async () => {
   const ctx = await scratch();
   const read = readTool();
@@ -37,6 +71,84 @@ test("read: line numbers, offsets, and a clean failure on a missing file", async
   const missing = await read.run({ path: "nope.txt" }, ctx);
   assert.equal(missing.ok, false);
   assert.match(missing.output, /read failed:/);
+});
+
+test("edit: $&, $', $`, $1 and $$ land byte-literally on both paths", async () => {
+  const ctx = await scratch();
+  const edit = editTool();
+  const replacements = ["$&", "$'", "$`", "$1", "$$", "$'a\\nb'", "$&$`$1"];
+  for (const replacement of replacements) {
+    await writeFile(join(ctx.cwd, "repl.txt"), "sleep 1\n");
+    const out = await edit.run(
+      { path: "repl.txt", old: "sleep 1", new: `printf %s ${replacement}` },
+      ctx,
+    );
+    assert.equal(out.ok, true);
+    assert.equal(
+      await readFile(join(ctx.cwd, "repl.txt"), "utf8"),
+      `printf %s ${replacement}\n`,
+      `replacement ${replacement} was interpreted as a pattern`,
+    );
+  }
+
+  // the replaceAll path is split/join: it must stay literal too
+  await writeFile(join(ctx.cwd, "all.txt"), "x x x\n");
+  const all = await edit.run(
+    { path: "all.txt", old: "x", new: "$&$1", replaceAll: true },
+    ctx,
+  );
+  assert.equal(all.ok, true);
+  assert.equal(
+    await readFile(join(ctx.cwd, "all.txt"), "utf8"),
+    "$&$1 $&$1 $&$1\n",
+  );
+});
+
+test("write and edit replace the file atomically, with no temp residue", async () => {
+  const ctx = await scratch();
+  const write = writeTool();
+  const dir = join(ctx.cwd, "a");
+  await write.run({ path: "a/b.txt", content: "first\n" }, ctx);
+  await write.run({ path: "a/b.txt", content: "second\n" }, ctx);
+  const edit = editTool();
+  const out = await edit.run(
+    { path: "a/b.txt", old: "second", new: "third" },
+    ctx,
+  );
+  assert.equal(out.ok, true);
+  assert.equal(await readFile(join(dir, "b.txt"), "utf8"), "third\n");
+  assert.deepEqual(
+    (await readdir(dir)).filter((n) => n.includes("arness-tmp")),
+    [],
+    "a temp file was left behind",
+  );
+
+  // an existing file keeps its mode: rename must not widen 0600 to 0644
+  await chmod(join(dir, "b.txt"), 0o600);
+  await edit.run({ path: "a/b.txt", old: "third", new: "fourth" }, ctx);
+  const info = await stat(join(dir, "b.txt"));
+  assert.equal(info.mode & 0o777, 0o600);
+  assert.equal(await readFile(join(dir, "b.txt"), "utf8"), "fourth\n");
+});
+
+test("read: a file past the byte cap is sliced by streaming, not loaded whole", async () => {
+  const ctx = await scratch();
+  const big = join(ctx.cwd, "big.log");
+  const line = "x".repeat(1023);
+  await writeFile(big, Array.from({ length: 9_000 }, () => line).join("\n"));
+  assert.ok((await stat(big)).size > 8 * 1024 * 1024);
+
+  const read = readTool();
+  const window = await read.run({ path: "big.log", limit: 3 }, ctx);
+  assert.equal(window.ok, true);
+  assert.equal(window.meta?.lines, 3);
+  assert.equal(window.meta?.truncated, true);
+  assert.match(window.output, /^1\| x/);
+  assert.match(window.output, /more lines follow/);
+
+  const offset = await read.run({ path: "big.log", offset: 2, limit: 1 }, ctx);
+  assert.equal(offset.meta?.lines, 1);
+  assert.match(offset.output, /^2\| x/);
 });
 
 test("write creates parents, edit is exact-string and refuses ambiguity", async () => {
@@ -119,7 +231,7 @@ test("grep, find and ls work against a temp dir", async () => {
   assert.equal(ls.ok, true);
 });
 
-test("bash: success, non-zero exit, timeout, and abort", async () => {
+test("bash: success and non-zero exit", async () => {
   const ctx = await scratch();
   const bash = bashTool({ defaultTimeoutMs: 5_000 });
 
@@ -134,21 +246,67 @@ test("bash: success, non-zero exit, timeout, and abort", async () => {
 
   const cwd = await bash.run({ command: "pwd" }, ctx);
   assert.equal(cwd.output.trim(), ctx.cwd);
+});
 
-  const timedOut = await bash.run({ command: "sleep 5", timeoutMs: 150 }, ctx);
+// The tool used to hang until the grandchild died: it resolved on `close`, and
+// a backgrounded process holds the inherited stdout/stderr pipes open forever.
+test("bash: a backgrounded grandchild cannot hang the call", async () => {
+  const ctx = await scratch();
+  const bash = bashTool({ defaultTimeoutMs: 5_000 });
+
+  const t0 = Date.now();
+  const started = await bash.run({ command: "sleep 30 & echo started" }, ctx);
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 3_000, `returned after ${elapsed}ms`);
+  assert.equal(started.ok, true);
+  assert.match(started.output, /started/);
+
+  // the timeout still fires on schedule, and says so
+  const t1 = Date.now();
+  const timedOut = await bash.run(
+    { command: "sleep 30 & wait", timeoutMs: 300 },
+    ctx,
+  );
+  const waited = Date.now() - t1;
+  assert.ok(waited < 3_000, `timed out call returned after ${waited}ms`);
   assert.equal(timedOut.ok, false);
   assert.equal(timedOut.meta?.timedOut, true);
-  assert.match(timedOut.output, /aborted after 150ms/);
+  assert.match(timedOut.output, /aborted after 300ms/);
+});
 
+test("bash: `tail -f` in the background returns instead of hanging", async () => {
+  const ctx = await scratch();
+  const bash = bashTool({ defaultTimeoutMs: 5_000 });
+  const t0 = Date.now();
+  const res = await bash.run(
+    { command: "tail -f notes.txt & echo tailing" },
+    ctx,
+  );
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 3_000, `returned after ${elapsed}ms`);
+  assert.equal(res.ok, true);
+  assert.match(res.output, /tailing/);
+});
+
+test("bash: abort kills the whole process group, grandchild included", async () => {
+  const ctx = await scratch();
+  const bash = bashTool({ defaultTimeoutMs: 30_000 });
   const controller = new AbortController();
-  const aborted = bash.run(
-    { command: "sleep 5" },
+  const running = bash.run(
+    { command: "sleep 30 & echo $! > grandchild.pid; wait" },
     { cwd: ctx.cwd, signal: controller.signal },
   );
+  const pid = Number(await waitForFile(join(ctx.cwd, "grandchild.pid")));
+  assert.ok(Number.isInteger(pid) && pid > 0, `bad pid ${pid}`);
+  assert.equal(await alive(pid), true, "the grandchild should be running");
+
   controller.abort();
-  const result = await aborted;
-  assert.equal(result.ok, false);
-  assert.equal(result.meta?.aborted, true);
+  const res = await running;
+  assert.equal(res.ok, false);
+  assert.equal(res.meta?.aborted, true);
+
+  for (let i = 0; i < 200 && (await alive(pid)); i += 1) await delay(25);
+  assert.equal(await alive(pid), false, `pid ${pid} survived the abort`);
 });
 
 test("registry: duplicate names are rejected, bad names are rejected", () => {

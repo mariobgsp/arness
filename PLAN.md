@@ -56,7 +56,8 @@ Fixtures committed at `test/fixtures/sse-text.txt` and `test/fixtures/sse-toolca
 - **Erasable syntax only** — no `enum`, `namespace`, parameter properties, or
   decorators. `tsconfig` sets `erasableSyntaxOnly: true`. `import type` must be explicit.
 - Type checking is a separate step: `tsc --noEmit` via `node --run typecheck`.
-  `typescript` is the **only** devDependency.
+  devDependencies are `typescript` and `@types/node` — both types-only, dev-only,
+  and never shipped.
 - Tests: `node --test test/*.test.ts`. No framework.
 - Run: `node src/main.ts`; `bin/arness` is a 3-line `sh` exec wrapper.
 
@@ -147,7 +148,11 @@ Wave 2 (named slots, files intentionally absent in v0): `capabilities/mcp.ts`,
 Hand-write instead of importing: param validation (~25 lines), YAML frontmatter scalars
 (~20 lines), diff display (~30 lines), LRU (`Map` + TTL).
 No markdown rendering, no syntax highlighting, no tokenizer, no sqlite, no singleflight.
-devDependency: `typescript` only (dev-only; node strips types without checking them).
+devDependencies: `typescript` (checking) and `@types/node` (stdlib types). Both are
+dev-only and change nothing at runtime, so neither touches the zero-runtime-dependency
+rule. Hand-written ambient typings were tried first and removed: they collapsed
+overloads — `readFile` declared as returning `Promise<string>` where reality gives a
+`Buffer` — so real bugs typechecked clean. Do not reintroduce a hand-rolled shim.
 
 ## Optimizer design
 
@@ -158,16 +163,27 @@ report.account -> emit {type:"optimized"}`.
 1. **prefixOrder** — systems first, order otherwise preserved; no-op when already ordered
    (port of routre's `OrderPrompt`). Keeps the cacheable region a contiguous head.
 2. **rtk** — per `tool_result`, deterministic, **fail-open**: return the original unless
-   strictly smaller (`changed:false, bytesBefore===bytesAfter`). v0 ships 4 of routre's 12
-   filters: strip blank lines, dedup consecutive identical lines (>=2), head(40)/tail(15)
-   truncate, collapse repeated long paths. Add filters 5-12 only if measured reduction
-   misses target.
-3. **clamp** — `maxAllowed = min(provider.maxOutputTokens, maxInputTokens - estInput - 512)`,
-   floor 1024. Prevents the 400s routed fallbacks produce.
+   strictly smaller (`changed:false, bytesBefore===bytesAfter`). Three filters ship:
+   strip blank lines, dedup consecutive identical lines (>=2), head(40)/tail(15)
+   truncate. A fourth, "collapse repeated long paths", was **deleted after review**: it
+   reconstructed the matched token verbatim and its only real mutation mangled `//` in
+   URLs, so it corrupted content the model then read while reporting a saving. A filter
+   that saves tokens by corrupting text is worse than no filter. Add routre's remaining
+   filters only if measured reduction misses target.
+3. **clamp** — self-calibrating and deliberately conservative:
+   `room = maxInputTokens - ceil(estInput / ratio) - reserve`, floored at 1024. `ratio`
+   is the ledger's measured `est / actual` (fallback 0.75) because the `chars/4`
+   estimator is known to undercount; `reserve` is tens of thousands of tokens, not the
+   512 this originally used. If the prompt cannot fit, **refuse the turn with an `error`
+   event** rather than sending an impossible request — a refused turn is recoverable, a
+   provider 400 on an append-only branch is not.
 4. **breakpoints** — `[systemPrefixEndIndex]`, plus `[lastMessageIndex]` only when
-   `stages.tailBreakpoint` is set, which is **off by default** (Anthropic-style caches
-   expire in ~5 min; a human thinking between turns pays 1.25x write and gets 0 reads).
-   Indices, not content markers: `Msg` stays wire-neutral.
+   `stages.tailBreakpoint` is set, which is **off by default**. This is recorded as a
+   *preference, not a measurement*: the active wire declares
+   `supportsCacheBreakpoints: false` and no breakpoint is ever sent, so the ledger holds
+   **zero** cache-write tokens and cannot settle the question. Revisit when a
+   breakpoint-capable adapter exists. Indices, not content markers: `Msg` stays
+   wire-neutral.
 5. **prune** — **off by default.** When on, replaces the content of `tool_result` events
    older than N events with a one-line stub. Lossy and causally coupled, therefore opt-in
    and always reported in `byStage`.
@@ -198,7 +214,8 @@ absence: `prompt_tokens_details.cached_tokens` OR `cache_read_input_tokens` /
 the running ratio so the `chars/4` knob is calibrated against this provider, not assumed.
 Net cache gauge (port): `cachedRead*0.9 - cachedWrite*0.25`, plus `cacheHitRatio`.
 Targets: RTK tool-result bytes reduced **>=60%** on a tool-heavy session with the fail-open
-rate reported; cache gauge **> 0** per session or the tail breakpoint stays off.
+rate reported; cache gauge **> 0** per session. The tail breakpoint stays off until a
+breakpoint-capable wire produces cache-write numbers to judge it by.
 Surface: one inline line per turn (`12.4k->8.1k -35% · cache 62% · rtk -3.1k`), `/savings` for
 totals, and one row per turn in `~/.local/state/arness/optimizer.jsonl`.
 
@@ -282,7 +299,9 @@ Spec of record: CONTEXT.md, section "Memory and auto-learn (locked)". Do not re-
    not a code change.
 2. Erasable-only TS: an `enum` compiles under `tsc` but dies at runtime under node.
    Mitigation: `erasableSyntaxOnly` + `node --run typecheck` in the check loop.
-3. Cache TTL vs human cadence (see breakpoints above).
+3. Cache TTL vs human cadence (see breakpoints above). **Unmeasured on the current
+   wire** — no breakpoints are sent, so there are no cache-write tokens in the ledger to
+   reason from. Recorded as a preference.
 4. Nondeterministic compression silently kills cache hits, and looks like "the provider got
    expensive" rather than a bug. Mitigation: determinism test + `stablePrefixHash` in every
    ledger row + fork equality tests, so a regression is a hash flip, not a mystery.

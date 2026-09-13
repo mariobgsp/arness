@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, readFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSession, readTail, ROOT_BRANCH } from "../src/core/session.ts";
@@ -128,6 +128,118 @@ test("a malformed line is skipped, not fatal", async () => {
   await appendFile(session.path, "{not json at all\n");
   const reopened = await openSession({ path: session.path, cwd: "/work" });
   assert.equal(reopened.events.length, 5);
+});
+
+test("a torn final line moves to a .bak before the next append", async () => {
+  const { session, events } = await fiveEvents();
+  // a crash mid-append: a partial line with no trailing newline
+  const torn = '{"id":"03a4deadbeef","seq":6,"kind":"assist';
+  await appendFile(session.path, torn);
+
+  const reopened = await openSession({ path: session.path, cwd: "/work" });
+  assert.equal(reopened.events.length, 5, "a torn tail is not an event");
+  const appended = await reopened.appendEvent("user_message", {
+    text: "after the tear",
+  });
+  assert.equal(appended.seq, 6);
+
+  // the append is readable back, and every line on disk parses
+  const raw = await readFile(session.path, "utf8");
+  const lines = raw.trim().split("\n");
+  assert.equal(lines.length, 6);
+  for (const line of lines) JSON.parse(line);
+
+  const again = await openSession({ path: session.path, cwd: "/work" });
+  assert.equal(again.events.length, 6);
+  assert.equal(again.events.at(-1)?.data.text, "after the tear");
+  assert.deepEqual(
+    again.events.slice(0, 5).map((e) => e.id),
+    events.map((e) => e.id),
+    "the pre-existing events survive",
+  );
+
+  // the torn bytes are recoverable, and they are not in the log
+  assert.equal(await readFile(`${session.path}.bak`, "utf8"), torn);
+  assert.equal(raw.includes("03a4deadbeef"), false);
+});
+
+test("a rejected append does not poison the queue", async () => {
+  const dir = await tempDir();
+  const path = join(dir, "log.jsonl");
+  const session = await openSession({ path, cwd: "/work" });
+  await mkdir(path); // appendFile onto a directory fails
+  await assert.rejects(
+    () => session.appendEvent("user_message", { text: "nominal" }),
+    /EISDIR|directory/i,
+  );
+  assert.equal(session.events.length, 0);
+
+  await rm(path, { recursive: true });
+  const ok = await session.appendEvent("user_message", {
+    text: "after the failure",
+  });
+  assert.equal(ok.seq, 1);
+  const reopened = await openSession({ path, cwd: "/work" });
+  assert.deepEqual(
+    reopened.events.map((e) => e.data.text),
+    ["after the failure"],
+  );
+});
+
+test("a fork point that is not an ancestor is refused, not silently wrong", async () => {
+  const { session, events } = await fiveEvents();
+  const third = events[2];
+  const fifth = events[4];
+  assert.ok(third && fifth);
+  const branch = await session.forkBranch(third.id);
+  await session.appendEvent("user_message", { text: "on the fork" });
+
+  // event 5 lives on main, so it is not in this branch's chain
+  await assert.rejects(() => session.forkBranch(fifth.id), /is not on branch/);
+
+  // a hand-edited log can still contain one: it must fail loudly, never
+  // truncate the parent chain into a silently wrong prefix
+  await appendFile(
+    session.path,
+    `${JSON.stringify({
+      id: "bad0001",
+      seq: 99,
+      ts: "2030-01-01T00:00:00.000Z",
+      kind: "fork",
+      branch: branch.id,
+      data: {
+        branchId: "bBAD",
+        parentBranchId: branch.id,
+        atEventId: fifth.id,
+      },
+    })}\n`,
+  );
+  const reopened = await openSession({ path: session.path, cwd: "/work" });
+  assert.throws(() => reopened.eventsOf("bBAD"), /is not on parent branch/);
+});
+
+test("a fork of a fork shares its parent chain's prefix", async () => {
+  const { session, events } = await fiveEvents();
+  const third = events[2];
+  assert.ok(third);
+  const b = await session.forkBranch(third.id);
+  const onB = await session.appendEvent("user_message", { text: "on b" });
+  const c = await session.forkBranch(onB.id);
+  const onC = await session.appendEvent("user_message", { text: "on c" });
+
+  const chainB = session.eventsOf(b.id);
+  const chainC = session.eventsOf(c.id);
+  assert.deepEqual(chainC, [...chainB, onC]);
+  assert.deepEqual(
+    chainC.slice(0, 3).map((e) => e.id),
+    events.slice(0, 3).map((e) => e.id),
+    "the grandparent's prefix survives two forks",
+  );
+  assert.deepEqual(
+    session.eventsOf(ROOT_BRANCH).map((e) => e.id),
+    events.map((e) => e.id),
+    "and neither fork touched main",
+  );
 });
 
 test("readTail returns the last n events in order", async () => {

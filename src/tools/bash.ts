@@ -6,7 +6,7 @@
  * promises nothing it cannot enforce. See README.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { resolve } from "node:path";
 
 import { type Tool, type ToolContext, type ToolOutcome } from "./registry.ts";
@@ -68,7 +68,14 @@ async function runBash(
       : ctx.cwd;
   const startedAt = Date.now();
 
-  const child = spawn("bash", ["-lc", command], { cwd, env: process.env });
+  // `detached` makes the child a process-group leader. A backgrounded grandchild
+  // inherits the stdout/stderr pipes, so `close` never fires while it lives, and
+  // killing only the direct pid leaves it running. Signals go to the group.
+  const child = spawn("bash", ["-lc", command], {
+    cwd,
+    env: process.env,
+    detached: true,
+  });
   let out = "";
   let truncated = false;
   let timedOut = false;
@@ -91,36 +98,62 @@ async function runBash(
   child.stdout?.on("data", onChunk);
   child.stderr?.on("data", onChunk);
 
-  const kill = (signal: string): void => {
+  /** Negative pid = the whole process group (bash and everything it started). */
+  const killGroup = (signal: NodeJS.Signals): void => {
+    if (child.pid === undefined) return;
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      // group already gone
+    }
     try {
       child.kill(signal);
     } catch {
       // already gone
     }
   };
-  let escalation: ReturnType<typeof setTimeout> | null = null;
+  // Escalation is deliberately not cleared when the direct child exits: that is
+  // exactly the case where a grandchild ignored SIGTERM and still holds the
+  // group. ponytail: 1 s of pid-reuse risk, per-group signals if it ever bites.
   const timer = setTimeout(() => {
     timedOut = true;
-    kill("SIGTERM");
-    escalation = setTimeout(() => kill("SIGKILL"), 1000);
+    killGroup("SIGTERM");
+    setTimeout(() => killGroup("SIGKILL"), 1000);
   }, timeoutMs);
-  const onAbort = (): void => kill("SIGKILL");
+  const onAbort = (): void => killGroup("SIGKILL");
   ctx.signal?.addEventListener("abort", onAbort);
 
   const exit = await new Promise<{
     code: number | null;
     signal: string | null;
   }>((resolveExit) => {
+    let settled = false;
+    const finish = (code: number | null, signal: string | null): void => {
+      if (settled) return;
+      settled = true;
+      resolveExit({ code, signal });
+    };
     child.on("error", (err) => {
       spawnError = err;
-      resolveExit({ code: null, signal: null });
+      finish(null, null);
     });
-    child.on("close", (code, signal) => resolveExit({ code, signal }));
+    // Resolve on `exit`, not `close`: `close` waits for the pipes, which a
+    // surviving background grandchild holds open forever.
+    child.on("exit", (code, signal) => {
+      const grace = setTimeout(() => {
+        detachStdio(child);
+        finish(code, signal);
+      }, 50);
+      child.once("close", (closeCode, closeSignal) => {
+        clearTimeout(grace);
+        finish(closeCode ?? code, closeSignal ?? signal);
+      });
+    });
   });
 
   clearTimeout(timer);
-  if (escalation) clearTimeout(escalation);
   ctx.signal?.removeEventListener("abort", onAbort);
+  detachStdio(child);
 
   const durationMs = Date.now() - startedAt;
   const meta = {
@@ -168,4 +201,18 @@ async function runBash(
     };
   }
   return { ok: true, output: body, meta };
+}
+
+/** Drop the pipes: their data listeners and the handles themselves. A grandchild
+ *  can hold a pipe open indefinitely, and a held pipe keeps the process alive. */
+function detachStdio(child: ChildProcess): void {
+  for (const stream of [child.stdout, child.stderr]) {
+    if (!stream) continue;
+    stream.removeAllListeners("data");
+    try {
+      stream.destroy();
+    } catch {
+      // already destroyed
+    }
+  }
 }

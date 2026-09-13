@@ -42,6 +42,9 @@ function result(partial: Partial<StreamResult>): StreamResult {
     firstTokenKind: "text",
     deltas: 0,
     chars: 0,
+    // A fake stream ends on its own terms unless a test says otherwise. Without
+    // this the loop's truncation check treats every fake stream as torn.
+    terminated: true,
     aborted: false,
     ...partial,
   };

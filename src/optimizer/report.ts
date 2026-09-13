@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 
 import { formatCount, percent, type TurnUsage } from "../core/tokens.ts";
 import type { StageReport, RequestReport } from "./index.ts";
-import { humanBytes } from "./index.ts";
+import { DEFAULT_ESTIMATE_RATIO, humanBytes } from "./index.ts";
 
 export interface LedgerRow {
   ts: string;
@@ -46,6 +46,35 @@ export interface LedgerRow {
 
 export function ledgerPath(stateDir: string): string {
   return join(stateDir, "optimizer.jsonl");
+}
+
+/**
+ * Calibration for the clamp: `estInput / input` over this machine's own ledger.
+ * The estimator is the only number that exists before a request, so the clamp
+ * needs to know how far below provider truth it usually lands. No ledger (or no
+ * usable rows) falls back to the measured default rather than assuming 1.0 —
+ * assuming 1.0 is the bug this function exists to prevent.
+ */
+export async function calibrationRatio(
+  path: string | undefined,
+): Promise<number> {
+  if (!path) return DEFAULT_ESTIMATE_RATIO;
+  let rows: LedgerRow[];
+  try {
+    rows = await readLedger(path);
+  } catch {
+    return DEFAULT_ESTIMATE_RATIO;
+  }
+  let est = 0;
+  let input = 0;
+  for (const row of rows) {
+    if (row.input > 0 && row.estInput > 0) {
+      est += row.estInput;
+      input += row.input;
+    }
+  }
+  if (input <= 0) return DEFAULT_ESTIMATE_RATIO;
+  return est / input;
 }
 
 export interface LedgerRowArgs {
@@ -133,12 +162,26 @@ export interface SavingsSummary {
   cacheHitRatio: number;
   /** port of the net gauge: reads are worth 0.9, writes cost 0.25 */
   netCacheGauge: number;
-  duplicateBodies: number;
-  duplicateInputTokens: number;
+  /** Repeated request bodies: same session, close enough in time to coalesce. */
+  repeatBodies: number;
+  repeatInputTokens: number;
   aborted: number;
 }
 
-export function summarize(rows: LedgerRow[]): SavingsSummary {
+/** How close in time two equal bodies must be for an in-flight coalescer to
+ *  have been able to cover them. Sequential re-runs are not that. */
+export const REPEAT_WINDOW_MS = 10 * 60 * 1000;
+
+export interface SummarizeOptions {
+  /** Restrict to one session. Set by callers that report one session. */
+  sessionId?: string;
+  windowMs?: number;
+}
+
+export function summarize(
+  rows: LedgerRow[],
+  opts: SummarizeOptions = {},
+): SavingsSummary {
   const s: SavingsSummary = {
     turns: rows.length,
     estInput: 0,
@@ -154,12 +197,17 @@ export function summarize(rows: LedgerRow[]): SavingsSummary {
     rtkFailOpen: 0,
     cacheHitRatio: 0,
     netCacheGauge: 0,
-    duplicateBodies: 0,
-    duplicateInputTokens: 0,
+    repeatBodies: 0,
+    repeatInputTokens: 0,
     aborted: 0,
   };
-  const seen = new Map<string, number>();
+  const windowMs = opts.windowMs ?? REPEAT_WINDOW_MS;
+  // Keyed by session: the same prompt re-run in a separate process is a prompt
+  // pattern, not a duplicate a request coalescer could have merged.
+  const lastSeen = new Map<string, number>();
   for (const row of rows) {
+    if (opts.sessionId !== undefined && row.sessionId !== opts.sessionId)
+      continue;
     s.estInput += row.estInput;
     s.input += row.input;
     s.output += row.output;
@@ -170,8 +218,17 @@ export function summarize(rows: LedgerRow[]): SavingsSummary {
     s.rtkBytesAfter += row.rtk?.bytesAfter ?? 0;
     s.rtkFailOpen += row.rtk?.failOpen ?? 0;
     if (row.aborted) s.aborted += 1;
-    const hash = row.bodyHash;
-    if (hash) seen.set(hash, (seen.get(hash) ?? 0) + 1);
+    const ts = Date.parse(row.ts);
+    const prev = lastSeen.get(`${row.sessionId}\u0000${row.bodyHash}`);
+    if (row.bodyHash && prev !== undefined && ts - prev <= windowMs) {
+      s.repeatBodies += 1;
+      s.repeatInputTokens += row.input;
+    }
+    if (row.bodyHash)
+      lastSeen.set(
+        `${row.sessionId}\u0000${row.bodyHash}`,
+        Number.isFinite(ts) ? ts : Number.MAX_SAFE_INTEGER,
+      );
   }
   s.rtkSavedPct =
     s.rtkBytesBefore > 0
@@ -183,11 +240,6 @@ export function summarize(rows: LedgerRow[]): SavingsSummary {
   s.cacheHitRatio =
     s.input > 0 ? Number((s.cachedRead / s.input).toFixed(3)) : 0;
   s.netCacheGauge = Math.round(s.cachedRead * 0.9 - s.cacheWrite * 0.25);
-  for (const [, count] of seen) if (count > 1) s.duplicateBodies += count - 1;
-  for (const row of rows) {
-    const hash = row.bodyHash;
-    if (hash && (seen.get(hash) ?? 0) > 1) s.duplicateInputTokens += row.input;
-  }
   return s;
 }
 
@@ -212,6 +264,6 @@ export function formatSavings(s: SavingsSummary): string {
     `cache          ${formatCount(s.cachedRead)} read · ${formatCount(s.cacheWrite)} write · hit ${(s.cacheHitRatio * 100).toFixed(1)}% · gauge ${s.netCacheGauge}`,
     `estimate       ${formatCount(s.estInput)} est / ${formatCount(s.input)} actual = ${s.estimateRatio}x`,
     `rtk            -${s.rtkSavedPct}% of ${formatCount(s.rtkBytesBefore)} bytes · ${s.rtkFailOpen} fail-open`,
-    `duplicates     ${s.duplicateBodies} duplicate bodies · ${formatCount(s.duplicateInputTokens)} tokens`,
+    `repeats        ${s.repeatBodies} repeated bodies in-session · ${formatCount(s.repeatInputTokens)} tokens (repeats, not coalescible duplicates)`,
   ].join("\n");
 }

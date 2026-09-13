@@ -72,6 +72,10 @@ export interface StreamResult {
   firstTokenKind: "reasoning" | "text" | null;
   deltas: number;
   chars: number;
+  /** True only when the stream ended on its own terms: `[DONE]` or a
+   *  `finish_reason`. EOF without either is a truncated stream, and partial
+   *  content must not be mistaken for a finished turn. */
+  terminated: boolean;
   aborted: boolean;
 }
 
@@ -117,6 +121,7 @@ export function emptyStreamResult(): StreamResult {
     firstTokenKind: null,
     deltas: 0,
     chars: 0,
+    terminated: false,
     aborted: false,
   };
 }

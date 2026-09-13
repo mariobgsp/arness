@@ -7,9 +7,11 @@ import {
   createOpenAIProvider,
   parseSSE,
   parseUsage,
+  readChunks,
   toWireMessages,
 } from "../src/providers/openai.ts";
-import type { StreamDelta } from "../src/providers/types.ts";
+import type { ProviderRequest, StreamDelta } from "../src/providers/types.ts";
+import { requestBodyHash } from "../src/optimizer/index.ts";
 
 // Committed live captures. Every test here reads them from disk: no network.
 const FIXTURES = join(import.meta.dirname ?? "test", "..", "test", "fixtures");
@@ -90,13 +92,30 @@ test("sse-toolcall: fragmented arguments concatenate, id and name appear once", 
   });
 });
 
-test("the echoed model changes mid-stream: last wins, and it is not a cache key", async () => {
+test("the echoed model changes mid-stream: last wins, and it never enters the cache key", async () => {
   const whole = await parseSSE(chunksOf(await fixture("sse-text.txt")));
   const text = await fixture("sse-text.txt");
   const first = /"model":"([^"]+)"/.exec(text)?.[1];
   const last = [...text.matchAll(/"model":"([^"]+)"/g)].pop()?.[1];
   assert.notEqual(first, last); // the capture really does flip
   assert.equal(whole.model, last);
+
+  // the cache key is the request, so an echoed model cannot move it. A request
+  // whose *asked-for* model differs does move it.
+  const req: ProviderRequest = {
+    model: "deepseek/deepseek-v4-flash",
+    messages: [{ role: "user", content: "hi" }],
+    maxTokens: 4096,
+    stream: true,
+  };
+  const hash = requestBodyHash(req);
+  assert.equal(requestBodyHash({ ...req }), hash);
+  assert.notEqual(
+    requestBodyHash({ ...req, model: String(first) }),
+    hash,
+    "keying on the echoed model would have moved the key mid-conversation",
+  );
+  assert.notEqual(first, req.model, "the echo is not what we asked for");
 });
 
 test("chunk boundaries never split a frame wrongly", async () => {
@@ -213,7 +232,8 @@ test("stream() sends one POST with the tools and max_tokens, and parses offline"
     apiKey: "test-key",
     now: clock(),
     fetchImpl: async (url, init) => {
-      seen.url = url;
+      seen.url =
+        url instanceof URL ? url.href : typeof url === "string" ? url : url.url;
       seen.init = init;
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
@@ -277,6 +297,57 @@ test("stream() sends one POST with the tools and max_tokens, and parses offline"
   ]);
   assert.equal((body.messages as unknown[]).length, 1);
   assert.equal(result.toolCalls[0]?.name, "read_file");
+});
+
+test("EOF with no [DONE] and no finish_reason is a truncated stream", async () => {
+  const text = await fixture("sse-text.txt");
+  const whole = await parseSSE(chunksOf(text, 23), {}, { now: clock() });
+  assert.equal(whole.terminated, true);
+  assert.equal(whole.content, "hello from arness");
+  assert.equal(whole.stopReason, "stop");
+
+  for (const fraction of [0.35, 0.6, 0.9]) {
+    const cut = text.slice(0, Math.floor(text.length * fraction));
+    const result = await parseSSE(chunksOf(cut, 23), {}, { now: clock() });
+    assert.equal(
+      result.terminated,
+      false,
+      `${fraction * 100}% of the fixture must not look finished`,
+    );
+    assert.equal(result.stopReason, "");
+    assert.equal(result.aborted, false);
+    assert.equal(
+      whole.content.startsWith(result.content),
+      true,
+      "whatever arrived is a prefix, and a prefix is not an answer",
+    );
+    assert.notEqual(result.content, whole.content);
+  }
+});
+
+test("an SSE frame that never ends fails loudly instead of buffering forever", async () => {
+  async function* flood(): AsyncGenerator<string> {
+    for (let i = 0; i < 8; i += 1)
+      yield `data: {"choices":[{"delta":{"content":"${"y".repeat(200_000)}"`;
+  }
+  await assert.rejects(() => parseSSE(flood()), /SSE frame exceeded/);
+});
+
+test("an abandoned body is cancelled, not left un-drained", async () => {
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const chunks = readChunks(stream);
+  const first = await chunks.next();
+  assert.equal(first.done, false);
+  await chunks.return(undefined); // the consumer walks away early
+  assert.equal(cancelled, true);
 });
 
 test("a non-2xx response becomes a ProviderError with the status", async () => {

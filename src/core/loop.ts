@@ -30,6 +30,7 @@ import {
 } from "../optimizer/index.ts";
 import {
   appendLedger,
+  calibrationRatio,
   ledgerRow,
   type LedgerRow,
 } from "../optimizer/report.ts";
@@ -78,6 +79,9 @@ export interface TurnResult {
   steps: number;
   toolCalls: number;
   aborted: boolean;
+  /** Set when the turn ended on a failure (provider throw, truncation, a prompt
+   *  that cannot fit). The result is still well-formed and the log is closed. */
+  error: string | null;
 }
 
 export function optimizeOptions(
@@ -93,6 +97,7 @@ export function optimizeOptions(
     maxTokensFloor: cfg.optimizer.maxTokensFloor,
     reserveTokens: cfg.optimizer.reserveTokens,
     rtk: cfg.optimizer.rtk,
+    ...(cfg.optimizer.prune ? { prune: { oldTurns: true } } : {}),
     ...(cfg.maxTokens === null ? {} : { requestedMaxTokens: cfg.maxTokens }),
     ...extra,
   };
@@ -115,6 +120,7 @@ export async function runTurn(
   let toolCalls = 0;
   let text = "";
   let steps = 0;
+  let turnError: string | null = null;
   // Every provider call in the turn, rolled up at the end; an abort before the
   // first step still returns a well-formed usage record.
   const stepUsages: TurnUsage[] = [];
@@ -122,140 +128,207 @@ export async function runTurn(
 
   emit({ type: "turn_start", input });
   await deps.session.appendEvent("user_message", { text: input });
+  // Once per turn, not per step: the ledger only grows at the end of a step, so
+  // the request stays byte-identical across the steps of one turn.
+  const estimateRatio = await calibrationRatio(deps.ledgerPath);
 
-  for (let step = 1; step <= maxSteps; step += 1) {
-    if (deps.signal?.aborted) {
-      aborted = true;
-      break;
-    }
-    steps = step;
-    const { request, report } = buildRequest(
-      deps.session,
-      deps.session.currentBranchId,
-      {
-        ...optimizeOptions(deps.config),
-        ...(deps.systemPrompt === undefined
-          ? {}
-          : { systemPrompt: deps.systemPrompt }),
-        ...deps.optimize,
-        tools: deps.registry.specs(),
-        stream: true,
-      },
-    );
-    emit({ type: "optimized", report });
+  try {
+    for (let step = 1; step <= maxSteps; step += 1) {
+      if (deps.signal?.aborted) {
+        aborted = true;
+        break;
+      }
+      steps = step;
+      const { request, report } = buildRequest(
+        deps.session,
+        deps.session.currentBranchId,
+        {
+          ...optimizeOptions(deps.config),
+          estimateRatio,
+          ...(deps.systemPrompt === undefined
+            ? {}
+            : { systemPrompt: deps.systemPrompt }),
+          ...deps.optimize,
+          tools: deps.registry.specs(),
+          stream: true,
+        },
+      );
+      emit({ type: "optimized", report });
+      // Refuse rather than send a request that cannot fit: the clamp would
+      // otherwise promise room the window does not have.
+      if (report.refused) {
+        turnError = report.refused;
+        emit({ type: "error", message: turnError });
+        await deps.session.appendEvent("error", {
+          reason: "prompt_too_large",
+          message: turnError,
+        });
+        break;
+      }
 
-    const stepStartedAt = now();
-    const streamed = await deps.provider.stream(request, deps.signal, {
-      onDelta: (delta) => {
-        if (delta.type === "reasoning")
-          emit({ type: "reasoning_delta", delta });
-        else if (delta.type === "text") emit({ type: "text_delta", delta });
-        else emit({ type: "tool_call_delta", delta }); // argument fragments, never answer text
-      },
-    });
-    const endedAt = now();
-    const usage = deriveTurnUsage({
-      model: request.model,
-      estInput: report.estInput,
-      usage: streamed.usage,
-      startedAt: stepStartedAt,
-      firstTokenAt: streamed.firstTokenAt,
-      endedAt,
-    });
-    stepUsages.push(usage);
-    if (firstTokenAt === null && streamed.firstTokenAt !== null)
-      firstTokenAt = streamed.firstTokenAt;
-    if (streamed.content !== "") text = streamed.content;
-
-    await deps.session.appendEvent("assistant_message", {
-      text: streamed.content,
-      reasoning: streamed.reasoning,
-      model: streamed.model ?? request.model,
-      stopReason: streamed.stopReason,
-      step,
-    });
-
-    const calls = streamed.toolCalls;
-    toolCalls += calls.length;
-    for (const call of calls)
-      await deps.session.appendEvent("tool_call", {
-        callId: call.id,
-        name: call.name,
-        args: call.args,
+      const stepStartedAt = now();
+      const streamed = await deps.provider.stream(request, deps.signal, {
+        onDelta: (delta) => {
+          if (delta.type === "reasoning")
+            emit({ type: "reasoning_delta", delta });
+          else if (delta.type === "text") emit({ type: "text_delta", delta });
+          else emit({ type: "tool_call_delta", delta }); // argument fragments, never answer text
+        },
       });
-
-    const outcomes: Array<{ call: WireToolCall; ok: boolean; output: string }> =
-      [];
-    for (const call of calls) {
-      if (deps.signal?.aborted) break;
-      emit({ type: "tool_call", call });
-      const outcome = await deps.registry.run(call.name, call.args, toolCtx);
-      emit({
-        type: "tool_result",
-        name: call.name,
-        ok: outcome.ok,
-        output: outcome.output,
+      const endedAt = now();
+      const usage = deriveTurnUsage({
+        model: request.model,
+        estInput: report.estInput,
+        usage: streamed.usage,
+        startedAt: stepStartedAt,
+        firstTokenAt: streamed.firstTokenAt,
+        endedAt,
       });
-      outcomes.push({ call, ok: outcome.ok, output: outcome.output });
-    }
-    for (const outcome of outcomes) {
-      await deps.session.appendEvent("tool_result", {
-        callId: outcome.call.id,
-        name: outcome.call.name,
-        ok: outcome.ok,
-        output: outcome.output,
+      stepUsages.push(usage);
+      if (firstTokenAt === null && streamed.firstTokenAt !== null)
+        firstTokenAt = streamed.firstTokenAt;
+      // EOF with no `[DONE]` and no finish_reason is a truncated stream, not an
+      // answer. Record what arrived, refuse to run half-parsed tool calls, and
+      // never let the partial text stand as the turn's answer.
+      const truncated =
+        !streamed.terminated &&
+        streamed.aborted !== true &&
+        deps.signal?.aborted !== true;
+      if (streamed.content !== "" && !truncated) text = streamed.content;
+
+      await deps.session.appendEvent("assistant_message", {
+        text: streamed.content,
+        reasoning: streamed.reasoning,
+        model: streamed.model ?? request.model,
+        stopReason: streamed.stopReason,
+        step,
+        ...(truncated ? { truncated: true } : {}),
       });
-    }
+      if (truncated) {
+        turnError = `stream ended without [DONE] or a finish_reason after ${streamed.chars} chars`;
+        await deps.session.appendEvent("error", {
+          reason: "truncated_stream",
+          message: turnError,
+        });
+        emit({ type: "error", message: turnError });
+      }
 
-    // usage lands last in the step: the event order the log promises is
-    // user_message -> assistant_message -> tool_call -> tool_result -> usage
-    await deps.session.appendEvent("usage", {
-      scope: "step",
-      model: usage.model,
-      step,
-      estInput: usage.estInput,
-      input: usage.input,
-      output: usage.output,
-      reasoning: usage.reasoning,
-      cachedRead: usage.cachedRead,
-      cacheWrite: usage.cacheWrite,
-      ttftMs: usage.ttftMs,
-      durationMs: usage.durationMs,
-      tokPerSec: usage.tokPerSec,
-      estimated: usage.estimated,
-      stopReason: streamed.stopReason,
-    });
+      const calls = streamed.toolCalls;
+      toolCalls += calls.length;
+      for (const call of calls)
+        await deps.session.appendEvent("tool_call", {
+          callId: call.id,
+          name: call.name,
+          args: call.args,
+        });
 
-    const row = ledgerRow({
-      report,
-      usage,
-      sessionId: deps.session.id,
-      branchId: deps.session.currentBranchId,
-      aborted: streamed.aborted || deps.signal?.aborted === true,
-    });
-    if (deps.ledgerPath) {
-      try {
-        await appendLedger(row, deps.ledgerPath);
-      } catch (err) {
+      const outcomes: Array<{
+        call: WireToolCall;
+        ok: boolean;
+        output: string;
+      }> = [];
+      for (const call of calls) {
+        if (deps.signal?.aborted || truncated) break;
+        emit({ type: "tool_call", call });
+        const outcome = await deps.registry.run(call.name, call.args, toolCtx);
         emit({
-          type: "error",
-          message: `ledger write failed: ${err instanceof Error ? err.message : String(err)}`,
+          type: "tool_result",
+          name: call.name,
+          ok: outcome.ok,
+          output: outcome.output,
+        });
+        outcomes.push({ call, ok: outcome.ok, output: outcome.output });
+      }
+      for (const outcome of outcomes) {
+        await deps.session.appendEvent("tool_result", {
+          callId: outcome.call.id,
+          name: outcome.call.name,
+          ok: outcome.ok,
+          output: outcome.output,
         });
       }
-    }
-    totals = addUsage(totals, usage);
-    emit({ type: "usage", usage, totals, ledger: row });
+      // Every declared call gets exactly one result. An abort (or a truncated
+      // stream) between calls would otherwise leave a dangling `tool_call` id in
+      // an append-only log, and no later request on that branch could ever be
+      // accepted: an unresumable branch from a log that cannot be rewritten.
+      const ran = new Set(outcomes.map((o) => o.call));
+      for (const call of calls) {
+        if (ran.has(call)) continue;
+        await deps.session.appendEvent("tool_result", {
+          callId: call.id,
+          name: call.name,
+          ok: false,
+          output: truncated
+            ? "not executed: stream ended without a terminator"
+            : "not executed: turn aborted",
+        });
+      }
 
-    if (streamed.aborted || deps.signal?.aborted === true) {
-      aborted = true;
-      break;
-    }
-    if (calls.length === 0) break;
-    if (step === maxSteps)
-      emit({
-        type: "error",
-        message: `stopped after ${maxSteps} steps with tool calls still pending`,
+      // usage lands last in the step: the event order the log promises is
+      // user_message -> assistant_message -> tool_call -> tool_result -> usage
+      await deps.session.appendEvent("usage", {
+        scope: "step",
+        model: usage.model,
+        step,
+        estInput: usage.estInput,
+        input: usage.input,
+        output: usage.output,
+        reasoning: usage.reasoning,
+        cachedRead: usage.cachedRead,
+        cacheWrite: usage.cacheWrite,
+        ttftMs: usage.ttftMs,
+        durationMs: usage.durationMs,
+        tokPerSec: usage.tokPerSec,
+        estimated: usage.estimated,
+        stopReason: streamed.stopReason,
       });
+
+      const row = ledgerRow({
+        report,
+        usage,
+        sessionId: deps.session.id,
+        branchId: deps.session.currentBranchId,
+        aborted: streamed.aborted || deps.signal?.aborted === true,
+      });
+      if (deps.ledgerPath) {
+        try {
+          await appendLedger(row, deps.ledgerPath);
+        } catch (err) {
+          emit({
+            type: "error",
+            message: `ledger write failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+      totals = addUsage(totals, usage);
+      emit({ type: "usage", usage, totals, ledger: row });
+
+      if (streamed.aborted || deps.signal?.aborted === true) {
+        aborted = true;
+        break;
+      }
+      if (truncated) break;
+      if (calls.length === 0) break;
+      if (step === maxSteps)
+        emit({
+          type: "error",
+          message: `stopped after ${maxSteps} steps with tool calls still pending`,
+        });
+    }
+  } catch (err) {
+    // A provider throw must not escape the loop: the log has to close, cleanup
+    // has to run, and the caller needs a well-formed result to exit on rather
+    // than a stack trace.
+    turnError = err instanceof Error ? err.message : String(err);
+    emit({ type: "error", message: turnError });
+    try {
+      await deps.session.appendEvent("error", {
+        reason: "provider_error",
+        message: turnError,
+      });
+    } catch {
+      // the log write is what failed; the result still stands
+    }
   }
 
   const turnEndedAt = now();
@@ -294,5 +367,13 @@ export async function runTurn(
     emit({ type: "aborted", reason: "signal" });
   }
 
-  return { text, usage: rolled, totals: turnDone, steps, toolCalls, aborted };
+  return {
+    text,
+    usage: rolled,
+    totals: turnDone,
+    steps,
+    toolCalls,
+    aborted,
+    error: turnError,
+  };
 }

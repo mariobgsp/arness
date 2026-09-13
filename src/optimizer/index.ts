@@ -30,7 +30,8 @@ export interface OptimizeOptions {
   tools?: ToolSpec[];
   stream?: boolean;
   /** Off by default: an Anthropic-style tail breakpoint is a write premium a
-   *  human pacing between turns never reads back. */
+   *  human pacing between turns never reads back, on a provider that honours
+   *  breakpoints at all. See PLAN.md — preference, not a measured result. */
   tailBreakpoint?: boolean;
   /** Deterministic system prompt, assembled by the caller. No timestamps. */
   systemPrompt?: string;
@@ -38,9 +39,15 @@ export interface OptimizeOptions {
   reserveTokens?: number;
   /** On by default; off makes the report show the uncompressed request. */
   rtk?: boolean;
-  /** Opt-in and lossy. `beforeIndex` is derived by the CALLER from event
-   *  positions, which keeps this stage causal. */
-  prune?: { beforeIndex: number };
+  /** Calibration: provider truth / `chars/4` estimate, from the ledger. The
+   *  estimator undercounts, so the clamp prices `estInput / ratio`. */
+  estimateRatio?: number;
+  /** Opt-in and lossy. `beforeIndex` is an absolute message index derived by
+   *  the CALLER from event positions, which keeps this stage causal; the config
+   *  knob uses `oldTurns`, whose cutoff follows the current turn and is
+   *  therefore tail-derived — which is exactly why it is off by default and
+   *  always reported. */
+  prune?: { beforeIndex: number } | { oldTurns: true };
 }
 
 export interface StageReport {
@@ -58,6 +65,8 @@ export interface RequestReport {
   maxTokens: number;
   /** True when the clamp pulled max_tokens below what was asked for. */
   clamped: boolean;
+  /** Set when the priced prompt cannot fit the window: do not send this. */
+  refused: string | null;
   cacheBreakpoints: number[];
   stages: StageReport[];
   rtk: {
@@ -128,6 +137,37 @@ function clampFloor(opts: OptimizeOptions): number {
   return Math.max(1, opts.maxTokensFloor ?? 1024);
 }
 
+/**
+ * Measured here: every ledger row has `prompt_tokens` above the `chars/4`
+ * estimate, ~0.757 of it. Until a ledger exists, assume the estimate is the
+ * optimistic one and reserve as if it undercounts.
+ */
+export const DEFAULT_ESTIMATE_RATIO = 0.757;
+
+/** Headroom kept below the context window. Tens of thousands, not hundreds:
+ *  the reserve is what absorbs an estimate that was wrong in the generous
+ *  direction, and a hosted model window is a hard wall, not a suggestion. */
+export const DEFAULT_RESERVE_TOKENS = 32_000;
+
+function clampRatio(ratio: number | undefined): number {
+  if (ratio === undefined || !Number.isFinite(ratio) || ratio <= 0)
+    return DEFAULT_ESTIMATE_RATIO;
+  return Math.min(1, ratio);
+}
+
+/** The absolute message index prune stubs up to, or 0 for "nothing". */
+function pruneCutoff(opts: OptimizeOptions, msgs: Msg[]): number {
+  const prune = opts.prune;
+  if (!prune) return 0;
+  if ("beforeIndex" in prune) return prune.beforeIndex;
+  // the current turn starts at the last user message: everything before it is
+  // an earlier turn, and earlier turns' tool output is the compressible mass
+  return Math.max(
+    0,
+    msgs.findLastIndex((m) => m.role === "user"),
+  );
+}
+
 export function buildRequest(
   session: Session,
   branchId: string | undefined,
@@ -190,17 +230,26 @@ export function buildRequest(
   const estInput = estMessages + estimateTools(opts.tools);
   const floor = clampFloor(opts);
   const requested = opts.requestedMaxTokens ?? opts.maxOutputTokens;
-  const room = opts.maxInputTokens - estInput - (opts.reserveTokens ?? 512);
+  const ratio = clampRatio(opts.estimateRatio);
+  const reserve = Math.max(0, opts.reserveTokens ?? DEFAULT_RESERVE_TOKENS);
+  // Price the estimate at provider truth before trusting it: the estimator is
+  // below actual on every row this repo has recorded.
+  const pricedInput = Math.ceil(estInput / ratio);
+  const room = opts.maxInputTokens - pricedInput - reserve;
   const maxTokens = Math.max(
     floor,
     Math.min(requested, opts.maxOutputTokens, room),
   );
+  const refused =
+    room < floor
+      ? `prompt does not fit: ~${pricedInput} tokens priced (${estInput} estimated at ${ratio}x) + ${reserve} reserved exceeds the ${opts.maxInputTokens} window`
+      : null;
   stages.push({
     name: "clamp",
     changed: maxTokens !== requested,
     bytesBefore: requested,
     bytesAfter: maxTokens,
-    note: `est ${estInput} of ${opts.maxInputTokens}, floor ${floor}`,
+    note: `est ${estInput} (priced ${pricedInput} at ${ratio}x) of ${opts.maxInputTokens}, reserve ${reserve}, floor ${floor}${refused ? ", refused" : ""}`,
   });
 
   const cacheBreakpoints: number[] = [];
@@ -222,24 +271,20 @@ export function buildRequest(
 
   {
     const before = sizeOf(msgs);
-    if (opts.prune && opts.prune.beforeIndex > 0) {
-      msgs = msgs.map((m, i) =>
-        i < (opts.prune?.beforeIndex ?? 0) && m.role === "tool"
-          ? { ...m, content: "[pruned tool result]" }
-          : m,
-      );
-      stages.push(
-        stage(
-          "prune",
-          before,
-          sizeOf(msgs),
-          true,
-          `before index ${opts.prune.beforeIndex}`,
-        ),
-      );
-    } else {
-      stages.push(stage("prune", before, before, false, "off"));
+    const cutoff = pruneCutoff(opts, msgs);
+    let touched = false;
+    if (cutoff > 0) {
+      msgs = msgs.map((m, i) => {
+        if (i >= cutoff || m.role !== "tool") return m;
+        touched = true;
+        return { ...m, content: "[pruned tool result]" };
+      });
     }
+    stages.push(
+      touched
+        ? stage("prune", before, sizeOf(msgs), true, `before index ${cutoff}`)
+        : stage("prune", before, before, false, "off"),
+    );
   }
 
   const request: ProviderRequest = {
@@ -259,6 +304,7 @@ export function buildRequest(
       estInput,
       maxTokens,
       clamped: maxTokens !== requested,
+      refused,
       cacheBreakpoints,
       stages,
       rtk,

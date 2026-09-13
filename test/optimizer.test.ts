@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Msg } from "../src/core/context.ts";
@@ -21,13 +21,20 @@ import {
 } from "../src/optimizer/index.ts";
 import {
   appendLedger,
+  calibrationRatio,
   formatInline,
+  formatSavings,
   ledgerPath,
   ledgerRow,
   readLedger,
   summarize,
+  type LedgerRow,
 } from "../src/optimizer/report.ts";
-import { compressToolResult } from "../src/optimizer/rtk.ts";
+import { compressToolResult, RTK_FILTER_NAMES } from "../src/optimizer/rtk.ts";
+import {
+  DEFAULT_ESTIMATE_RATIO,
+  DEFAULT_RESERVE_TOKENS,
+} from "../src/optimizer/index.ts";
 
 const LONG_OUTPUT = [
   ...Array.from({ length: 60 }, () => "duplicate line that must fold"),
@@ -123,6 +130,33 @@ test("(b2) rtk does shrink a tool-heavy result, deterministically, and reports i
   assert.ok(first.text.includes("lines omitted"));
 });
 
+test("(b4) the deleted collapse filter cannot touch paths, URLs or JSON-ish lines", () => {
+  const path = "/tmp/some/very/long/path/segment/that/repeats/file.txt";
+  const lines = [
+    `read ${path}`,
+    "unrelated line",
+    `read ${path}`,
+    "  https://api.example.com/v1/items?x=//double",
+    '<html><body><a href="https://a.example.com//x">link</a></body></html>',
+    '{"url":"https://api.example.com//v1","nested":{"path":"/a//b//c"}}',
+    `cat ${path}`,
+  ];
+  const input = lines.join("\n");
+  const result = compressToolResult(input);
+  // byte-for-byte: a filter that mutates content is worse than a missing one
+  assert.equal(result.text, input);
+  assert.equal(result.changed, false);
+  for (const line of lines) assert.equal(result.text.includes(line), true);
+  // and the filter itself is gone, not merely dormant
+  assert.equal(RTK_FILTER_NAMES.includes("collapse-long-paths"), false);
+  assert.deepEqual(RTK_FILTER_NAMES, [
+    "strip-blank-lines",
+    "dedup-consecutive",
+    "head-tail-truncate",
+  ]);
+  assert.equal(result.filters.includes("collapse-long-paths"), false);
+});
+
 test("(b3) the rtk stage touches tool results only, and reports fail-open count", async () => {
   const session = await toolHeavySession();
   const { request, report } = buildRequest(session, "main", baseOpts());
@@ -183,6 +217,8 @@ test("(d) the clamp never returns max_tokens below the floor", () => {
     tiny.report.stages.find((s) => s.name === "clamp")?.changed,
     true,
   );
+  // a window that cannot hold the reserve is refused, not silently under-served
+  assert.match(String(tiny.report.refused), /does not fit/);
 
   const requestedTiny = buildRequest(
     { ...emptySession() } as unknown as Session,
@@ -198,9 +234,100 @@ test("(d) the clamp never returns max_tokens below the floor", () => {
   );
   assert.equal(normal.report.maxTokens, 8192);
   assert.equal(normal.report.clamped, false);
+  assert.equal(normal.report.refused, null);
+  assert.equal(DEFAULT_RESERVE_TOKENS, 32_000);
 });
 
-test("(e) the optimizer and the counter return the same estimate for the same text", async () => {
+const BIG_PROMPT = "x".repeat(400_000); // estInput = 100_000 at chars/4
+
+async function bigSession(): Promise<Session> {
+  const dir = await mkdtemp(join(tmpdir(), "arness-clamp-"));
+  const session = await openSession({ dir, cwd: "/work" });
+  await session.appendEvent("user_message", { text: BIG_PROMPT });
+  return session;
+}
+
+test("(f) the clamp prices the estimate before trusting it, and refuses an over-window prompt", async () => {
+  const session = await bigSession();
+  const tight = buildRequest(session, "main", {
+    model: "m",
+    maxInputTokens: 200_000,
+    maxOutputTokens: 100_000,
+    requestedMaxTokens: 100_000,
+    reserveTokens: DEFAULT_RESERVE_TOKENS,
+    estimateRatio: 0.75,
+    rtk: false,
+  }).report;
+  assert.equal(tight.estInput, 100_000);
+  assert.equal(tight.maxTokens, 34_666); // 200_000 - ceil(100_000/0.75) - 32_000
+  assert.equal(tight.refused, null);
+  const naiveRoom = 200_000 - tight.estInput - DEFAULT_RESERVE_TOKENS;
+  assert.ok(
+    tight.maxTokens < naiveRoom,
+    "the calibrated room must be smaller than the naive one",
+  );
+
+  // the exact bug: the naive clamp fits, the honest one does not
+  const naiveInput = 140_000 - tight.estInput - DEFAULT_RESERVE_TOKENS;
+  assert.ok(naiveInput > 1024, "the old clamp would have sent this");
+  const over = buildRequest(session, "main", {
+    model: "m",
+    maxInputTokens: 140_000,
+    maxOutputTokens: 100_000,
+    requestedMaxTokens: 100_000,
+    reserveTokens: DEFAULT_RESERVE_TOKENS,
+    estimateRatio: 0.75,
+    rtk: false,
+  }).report;
+  assert.match(String(over.refused), /prompt does not fit/);
+  assert.equal(over.maxTokens, 1024);
+});
+
+test("(g) calibration comes from the ledger, with a fallback when there is none", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "arness-cal-"));
+  assert.equal(DEFAULT_ESTIMATE_RATIO, 0.757);
+  assert.equal(await calibrationRatio(undefined), DEFAULT_ESTIMATE_RATIO);
+  assert.equal(
+    await calibrationRatio(join(dir, "missing.jsonl")),
+    DEFAULT_ESTIMATE_RATIO,
+    "no ledger: fall back to the measured default, never to 1.0",
+  );
+  const path = join(dir, "optimizer.jsonl");
+  await writeFile(
+    path,
+    `${[
+      {
+        ts: "2026-01-01T00:00:00.000Z",
+        sessionId: "s",
+        estInput: 500,
+        input: 1000,
+      },
+      {
+        ts: "2026-01-01T00:00:10.000Z",
+        sessionId: "s",
+        estInput: 250,
+        input: 500,
+      },
+      { ts: "2026-01-01T00:00:20.000Z", sessionId: "s", estInput: 0, input: 0 },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join("\n")}\n`,
+  );
+  assert.equal(await calibrationRatio(path), 0.5, "this ledger says 0.5x");
+  const calibrated = buildRequest(await bigSession(), "main", {
+    model: "m",
+    maxInputTokens: 200_000,
+    maxOutputTokens: 100_000,
+    requestedMaxTokens: 100_000,
+    reserveTokens: DEFAULT_RESERVE_TOKENS,
+    estimateRatio: await calibrationRatio(path),
+    rtk: false,
+  }).report;
+  assert.equal(calibrated.maxTokens, 1024, "0.5x prices 100k as 200k");
+  assert.match(String(calibrated.refused), /does not fit/);
+});
+
+test("(e) one estimator: the estimate comes from core/tokens.ts and nowhere else", async () => {
   const session = await toolHeavySession();
   const { request, report } = buildRequest(
     session,
@@ -239,6 +366,32 @@ test("(e) the optimizer and the counter return the same estimate for the same te
   assert.equal(
     report.estInput,
     manual + toolArgs + estimateTokens(JSON.stringify(request.tools)),
+  );
+
+  // the invariant is "exactly one chars/4 estimator in the codebase": a second
+  // one is how the optimizer and the counter start disagreeing
+  const srcRoot = join(import.meta.dirname ?? ".", "..", "src");
+  const files = (await readdir(srcRoot, { recursive: true })).filter(
+    (f) => typeof f === "string" && f.endsWith(".ts"),
+  );
+  assert.ok(files.length > 10);
+  const offenders: string[] = [];
+  for (const rel of files) {
+    if (rel === join("core", "tokens.ts")) continue;
+    const text = await readFile(join(srcRoot, rel), "utf8");
+    // prose says "chars/4" all over the place; a second *estimator* divides a
+    // length by four, so that is what is matched
+    if (/\.length\s*\/\s*(4|CHARS_PER_TOKEN)\b/.test(text)) offenders.push(rel);
+  }
+  assert.deepEqual(offenders, [], "a second chars/4 estimator appeared");
+  const tokens = await readFile(join(srcRoot, "core", "tokens.ts"), "utf8");
+  assert.match(tokens, /CHARS_PER_TOKEN = 4/);
+  assert.match(tokens, /\.length \/ CHARS_PER_TOKEN/);
+  const seam = await readFile(join(srcRoot, "optimizer", "index.ts"), "utf8");
+  assert.match(
+    seam,
+    /from "\.\.\/core\/tokens\.ts"/,
+    "the seam must import THE estimator, not re-derive it",
   );
 });
 
@@ -373,12 +526,55 @@ test("the ledger round-trips, counts duplicate bodies, and formats inline", asyn
     summary.rtkSavedPct > 40,
     `expected real compression, got ${summary.rtkSavedPct}%`,
   );
-  assert.equal(summary.duplicateBodies, 1);
-  assert.equal(summary.duplicateInputTokens, 2000);
+  assert.equal(summary.repeatBodies, 1);
+  assert.equal(summary.repeatInputTokens, 1000, "the repeated request's input");
   assert.match(formatInline(row), /^\d+~->1\.0k \d+% · cache 50% · rtk -\d/);
   assert.match(formatInline(row), /cache 50%/);
   assert.deepEqual(await readLedger(`${dir}/nope.jsonl`), []);
 });
+
+test("repeats are counted in-session and in-window, not across processes", () => {
+  const rows: LedgerRow[] = [
+    baseRow({}),
+    baseRow({ ts: "2026-01-01T00:00:30.000Z" }), // same session, inside the window
+    baseRow({ sessionId: "s2" }), // a re-run in another process
+    baseRow({ ts: "2026-01-01T05:00:00.000Z" }), // same session, long after
+  ];
+  const summary = summarize(rows);
+  assert.equal(summary.repeatBodies, 1);
+  assert.equal(summary.repeatInputTokens, 1000);
+  assert.equal(summarize(rows, { windowMs: 0 }).repeatBodies, 0);
+  assert.equal(summarize(rows, { sessionId: "s2" }).repeatBodies, 0);
+  const line = formatSavings(summary);
+  assert.match(line, /repeats\s+1 repeated bodies in-session/);
+  assert.match(line, /repeats, not coalescible duplicates/);
+});
+
+function baseRow(over: Partial<LedgerRow>): LedgerRow {
+  return {
+    ts: "2026-01-01T00:00:00.000Z",
+    sessionId: "s1",
+    branchId: "main",
+    model: "m",
+    estInput: 100,
+    input: 1000,
+    output: 10,
+    reasoning: 0,
+    cachedRead: 0,
+    cacheWrite: 0,
+    maxTokens: 1024,
+    messages: 2,
+    cacheBreakpoints: [],
+    stages: [],
+    rtk: { bytesBefore: 0, bytesAfter: 0, changed: 0, failOpen: 0 },
+    stablePrefixHash: "h",
+    bodyHash: "body",
+    ttftMs: null,
+    tokPerSec: null,
+    aborted: false,
+    ...over,
+  };
+}
 
 test("canonicalJson is key-order independent", () => {
   assert.equal(

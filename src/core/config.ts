@@ -15,16 +15,19 @@ export interface ModelLimits {
 }
 
 export interface OptimizerConfig {
-  /** Anthropic-style tail breakpoint. Off by default: a human thinking between
-   *  turns pays the write premium and never reads it back. */
+  /** Anthropic-style tail breakpoint. Off by default: it is a preference, not a
+   *  measured result — the active provider does not honour breakpoints at all,
+   *  so the ledger has no cache-write tokens to judge it by. See PLAN.md. */
   tailBreakpoint: boolean;
   rtk: boolean;
-  /** Lossy: stub old tool results. Off by default, always reported when on. */
+  /** Lossy: stub tool results from turns before the current one. Off by default,
+   *  always reported when on. */
   prune: boolean;
   /** Clamp floor. Reasoning tokens count against max_tokens, so a tiny cap
    *  produces reasoning-only turns. */
   maxTokensFloor: number;
-  /** Headroom kept below the context window when clamping. */
+  /** Headroom kept below the context window when clamping. Tens of thousands:
+   *  this is what absorbs an estimate that was wrong in the generous direction. */
   reserveTokens: number;
 }
 
@@ -56,7 +59,7 @@ const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
     rtk: true,
     prune: false,
     maxTokensFloor: 1024,
-    reserveTokens: 512,
+    reserveTokens: 32_000,
   },
   modelLimits: {
     "*claude*": { contextWindow: 1_000_000, maxOutputTokens: 64_000 },

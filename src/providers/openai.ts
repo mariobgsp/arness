@@ -60,6 +60,8 @@ export interface ParseOptions {
   now?: () => number;
 }
 
+export const MAX_SSE_BUFFER = 1024 * 1024;
+
 /** Split a byte/text stream into SSE frames. Pure: no network, no clock except `now`. */
 export async function parseSSE(
   source: AsyncIterable<Uint8Array | string>,
@@ -79,6 +81,7 @@ export async function parseSSE(
     firstTokenKind: null,
     deltas: 0,
     chars: 0,
+    terminated: false,
     aborted: false,
   };
   const byIndex = new Map<number, WireToolCall>();
@@ -121,6 +124,10 @@ export async function parseSSE(
     }
     buf +=
       typeof raw === "string" ? raw : decoder.decode(raw, { stream: true });
+    if (buf.length > MAX_SSE_BUFFER)
+      throw new ProviderError(
+        `SSE frame exceeded ${MAX_SSE_BUFFER} bytes without a blank-line boundary`,
+      );
     for (;;) {
       const end = nextFrameEnd(buf);
       if (!end) break;
@@ -128,6 +135,7 @@ export async function parseSSE(
       buf = buf.slice(end.index + end.length);
       if (handleFrame(frame)) {
         done = true;
+        result.terminated = true; // `[DONE]`
         break;
       }
     }
@@ -227,6 +235,7 @@ function applyChunk(
   }
   if (typeof choice.finish_reason === "string" && choice.finish_reason !== "") {
     result.stopReason = choice.finish_reason;
+    result.terminated = true;
   }
 }
 
@@ -325,6 +334,9 @@ export async function* readChunks(
       if (value) yield value;
     }
   } finally {
+    // Every early exit (abort, truncation, a throw downstream) leaves the body
+    // un-drained otherwise, which leaks the connection until it times out.
+    await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
