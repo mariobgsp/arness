@@ -279,6 +279,9 @@ export interface MemoryManager {
   facts(target: MemoryTarget): readonly MemoryEntry[];
   /** `/memory`: the stored facts, the count, and the budget used. */
   report(): string;
+  /** Clear the per-turn refusal counter. Called once per turn by the host, so
+   *  the failure cap bounds one turn without wedging the session forever. */
+  newTurn(): void;
 }
 
 function schema(
@@ -575,6 +578,9 @@ export async function startMemoryCapability(
       return frozen.filter((e) => e.target === target);
     },
     report,
+    newTurn(): void {
+      failures = 0;
+    },
   };
 }
 

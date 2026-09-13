@@ -323,6 +323,9 @@ export interface TuiDeps {
   readSkill?: (name: string) => Promise<string | null>;
   /** `/memory` reporter, owned by the memory capability. */
   memoryReport?: () => string;
+  /** Called once per turn: the memory capability's per-turn refusal cap is
+   *  per-turn, so it must not wedge the session across turns. */
+  memoryTurn?: () => void;
   onThemeMode?: (mode: ThemeMode) => void;
   /** Extension slash commands, dispatched after the builtins. */
   extCommands?: ExtCommandTable;
@@ -427,6 +430,7 @@ export async function startTui(
   };
 
   const runPrompt = async (prompt: string): Promise<void> => {
+    deps.memoryTurn?.();
     controller = new AbortController();
     status.busy = true;
     const loopDeps: LoopDeps = {

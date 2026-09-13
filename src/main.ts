@@ -425,6 +425,7 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
         themeMode: cfg.theme.mode,
         readSkill: skillReader(skills),
         memoryReport: () => memory.report(),
+        memoryTurn: () => memory.newTurn(),
         ...(ext ? { extCommands: ext.commands } : {}),
         ...(ext ? { ext: ext.gate } : {}),
       },
@@ -564,6 +565,7 @@ async function runPrint(
   const controller = new AbortController();
   const onSigint = (): void => controller.abort();
   process.on("SIGINT", onSigint);
+  memory.newTurn(); // print mode is exactly one turn
 
   // stdout: answer text, coalesced to <=1 write / 16ms.
   const out = createCoalescer((text) => process.stdout.write(text), {
