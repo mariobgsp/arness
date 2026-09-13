@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test test/*.test.ts test/ext/*.test.ts",
     "check": "node scripts/check-names.mjs",
+    "smoke": "node scripts/smoke.mjs",
     "verify": "node --run check && node --run typecheck && node --run test"
   },
   "devDependencies": {
