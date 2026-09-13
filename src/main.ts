@@ -43,6 +43,10 @@ import {
   stopAgentCapability,
 } from "./capabilities/agents.ts";
 import { startTodoCapability } from "./capabilities/todo.ts";
+import {
+  startTodoGuard,
+  type TodoGuardManager,
+} from "./capabilities/todo-guard.ts";
 import { startMemoryCapability } from "./capabilities/memory.ts";
 import { bashTool } from "./tools/bash.ts";
 import { editTool, readTool, writeTool } from "./tools/fs.ts";
@@ -377,6 +381,7 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
   let search: Awaited<ReturnType<typeof startSearchCapability>> | undefined;
   let agents: Awaited<ReturnType<typeof startAgentCapability>> | undefined;
   let extForTui: ExtSystem | null | undefined;
+  let guard: TodoGuardManager | undefined;
   // Core, not an extension, so it starts outside the try: the todo list is a
   // session-level facility and a failing MCP server must not take it down.
   const todo = startTodoCapability(session, registry);
@@ -418,6 +423,8 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
     extForTui = ext;
     if (ext) {
       await ext.loader.load();
+      // Opt-in: false registers no tools and installs no hook.
+      guard = startTodoGuard(cfg.todo.guard, todo, registry, ext.bus);
       await ext.bus.emit("session_start", {
         sessionId: session.id,
         cwd: cfg.cwd,
@@ -455,6 +462,7 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
     if (search !== undefined) await stopSearchCapability(search);
     if (lsp !== undefined) await stopLspServers(lsp);
     if (mcp !== undefined) await stopMcpServers(mcp);
+    if (guard !== undefined) guard.stop();
     todo.stop();
     memory.stop();
   }
@@ -479,7 +487,7 @@ async function runPrint(
   const registry = buildRegistry();
   // Print mode runs one turn then exits, so the manager is not tracked for
   // cleanup the way the interactive path's capabilities are.
-  startTodoCapability(session, registry);
+  const todo = startTodoCapability(session, registry);
   const skillProblems: string[] = [];
   const skills = await loadSkills(
     cfg.skills.skillsDir,
@@ -513,8 +521,11 @@ async function runPrint(
     systemPrompt,
   });
   const ext = cli.noExt ? null : buildExtSystem(cfg, session.id, registry);
+  let guard: TodoGuardManager | undefined;
   if (ext) {
     await ext.loader.load();
+    // Opt-in: false registers no tools and installs no hook.
+    guard = startTodoGuard(cfg.todo.guard, todo, registry, ext.bus);
     await ext.bus.emit("session_start", {
       sessionId: session.id,
       cwd: cfg.cwd,
@@ -580,6 +591,7 @@ async function runPrint(
         reason: "dry-run",
       });
     }
+    if (guard !== undefined) guard.stop();
     return 0;
   }
 
@@ -665,6 +677,7 @@ async function runPrint(
       await stopSearchCapability(search);
       await stopLspServers(lsp);
       await stopMcpServers(mcp);
+      if (guard !== undefined) guard.stop();
       memory.stop();
     },
   );
