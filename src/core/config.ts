@@ -156,8 +156,8 @@ const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
   },
   skills: {
     skillsDir: "~/.config/arness/skills",
-    maxEntries: 40,
-    maxIndexChars: 4000,
+    maxEntries: 80,
+    maxIndexChars: 6000,
   },
   memory: {
     memoryCap: 2200,

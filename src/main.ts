@@ -98,6 +98,12 @@ export async function composeSystemPrompt(
   });
 }
 
+/** Duplicate names inside one skills root are a load-time loss the prompt alone
+ *  cannot show; say it once, on stderr, before the UI owns the terminal. */
+function reportSkillProblems(problems: string[]): void {
+  for (const p of problems) process.stderr.write(`arness: skills: ${p}\n`);
+}
+
 /** `/skill <name>` reader over the frozen map: full bodies on explicit demand
  *  only, never injected into the prompt. */
 export function skillReader(
@@ -376,7 +382,14 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
   const todo = startTodoCapability(session, registry);
   // Skills and memory are loaded ONCE, here: the same frozen map feeds both the
   // prompt and `/skill`, and memory's snapshot is frozen for the whole session.
-  const skills = await loadSkills(cfg.skills.skillsDir, cfg.cwd);
+  const skillProblems: string[] = [];
+  const skills = await loadSkills(
+    cfg.skills.skillsDir,
+    cfg.cwd,
+    [],
+    skillProblems,
+  );
+  reportSkillProblems(skillProblems);
   const memory = await startMemoryCapability(cfg.memory, registry, {
     session,
     dir: memoryDir(cfg),
@@ -467,7 +480,14 @@ async function runPrint(
   // Print mode runs one turn then exits, so the manager is not tracked for
   // cleanup the way the interactive path's capabilities are.
   startTodoCapability(session, registry);
-  const skills = await loadSkills(cfg.skills.skillsDir, cfg.cwd);
+  const skillProblems: string[] = [];
+  const skills = await loadSkills(
+    cfg.skills.skillsDir,
+    cfg.cwd,
+    [],
+    skillProblems,
+  );
+  reportSkillProblems(skillProblems);
   const memory = await startMemoryCapability(cfg.memory, registry, {
     session,
     dir: memoryDir(cfg),

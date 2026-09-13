@@ -35,11 +35,15 @@ frozen-snapshot cache rule.
 `~/.config/arness/skills/`, `<cwd>/.arness/skills/`), one `SKILL.md` per dir,
 later wins on collision, missing dir skipped never fatal, unknown frontmatter
 tolerated. Frontmatter: `name` (required, dirname fallback), `description`
-(required, one line, 200ch truncate), everything else into `meta` verbatim;
-body is markdown after `---`. Index block for the system prompt only:
-`## Skills (N)` plus `- <name>: <description>` lines, cap 40 entries and 4000
-chars sorted alpha, overflow line `- ... (+M more, read SKILL.md)`; full body
-never injected. Snapshot frozen at session start. `skill <name>` slash command
+(required, collapsed to one line, length kept — the renderer truncates; YAML
+block scalars `|`/`>` accepted), everything else into `meta` verbatim;
+body is markdown after `---`. Index block for the system prompt only: a header
+naming the bodies root, an alphabetical roster line naming EVERY skill, then
+`- <name>: <description>` detail lines (description cut at a word boundary with
+`…`), default cap 80 entries and 6000 chars sorted alpha, overflow line
+`- ... (+M more: ls <root>, then read <root>/<name>/SKILL.md)`; full body
+never injected. Duplicate names inside one root are reported as a problem.
+Snapshot frozen at session start. `skill <name>` slash command
 in `src/core/commands.ts` cats the body on demand.
 
 `src/core/system-prompt.ts` (new, PLAN step-9 slot): assemble `[static prose,
@@ -79,7 +83,7 @@ kept — the name guard requires it).
 - Risky batch: dry-run shows the index hit then an explicit `read` (no body
   auto-injected); rewritten tool lists contain no foreign literals.
 - Global after each batch: full tests green; diff stat shows at most
-  batch-size new files; the index block stays within 4000 chars.
+  batch-size new files; the index block stays within 6000 chars.
 
 ## Files (4 code, 58 content, 2 tests)
 
