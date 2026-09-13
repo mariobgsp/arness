@@ -58,7 +58,10 @@ test("parse reads a YAML block scalar, never a literal '|'", () => {
   );
   assert.equal(s.description, "first line second line");
   assert.equal(s.meta["meta-key"], "kept");
-  const folded = parseSkillFile("y", `---\ndescription: >-\n  folded\n  text\n---\nb`);
+  const folded = parseSkillFile(
+    "y",
+    `---\ndescription: >-\n  folded\n  text\n---\nb`,
+  );
   assert.equal(folded.description, "folded text");
 });
 
@@ -112,28 +115,39 @@ test("index names every skill in the roster, details capped by entries and chars
     maxChars: 4000,
   });
   const lines = index.split("\n");
-  assert.equal(lines[0], `## Skills (${total}) — bodies: ${skillsSeedDir()}/<name>/SKILL.md`);
+  assert.equal(
+    lines[0],
+    `## Skills (${total}) — bodies: ${skillsSeedDir()}/<name>/SKILL.md`,
+  );
   // NOTHING is invisible: the roster names every entry, whatever the caps do.
   const roster = lines
     .filter((line) => line.startsWith("all: ") || line.startsWith("  "))
     .join(" ")
     .replace(/\s+/g, " ");
-  for (const name of names) assert.ok(roster.includes(name), `${name} in roster`);
+  for (const name of names)
+    assert.ok(roster.includes(name), `${name} in roster`);
   // Detail lines are the alphabetically-first names, in order, and the char cap
   // (not the entry cap) decides how many fit.
   const details = lines.filter(
     (line) => line.startsWith("- ") && !line.startsWith("- ..."),
   );
-  assert.ok(details.length < total, "the char cap binds: some entries overflow");
+  assert.ok(
+    details.length < total,
+    "the char cap binds: some entries overflow",
+  );
   assert.deepEqual(
     details.map((line) => line.slice(2, line.indexOf(": "))),
     names.slice(0, details.length),
   );
   // The overflow line is actionable: a count, a list command, and a path.
-  const overflow = /- \.\.\. \(\+(\d+) more: ls (.+), then read \2\/<name>\/SKILL\.md\)$/.exec(
-    lines[lines.length - 1] ?? "",
+  const overflow =
+    /- \.\.\. \(\+(\d+) more: ls (.+), then read \2\/<name>\/SKILL\.md\)$/.exec(
+      lines[lines.length - 1] ?? "",
+    );
+  assert.ok(
+    overflow,
+    `actionable overflow line, got: ${lines[lines.length - 1]}`,
   );
-  assert.ok(overflow, `actionable overflow line, got: ${lines[lines.length - 1]}`);
   assert.equal(overflow[2], skillsSeedDir());
   // Every name is either a detail line or inside the stated overflow count —
   // the tail the detail cap dropped is exactly the tail the line admits to.
@@ -151,17 +165,16 @@ test("index names every skill in the roster, details capped by entries and chars
     ]),
     { maxEntries: DEFAULT_MAX_ENTRIES, maxChars: 4000 },
   );
-  assert.ok(
-    !fits.includes("more:"),
-    "no overflow line when nothing overflows",
-  );
+  assert.ok(!fits.includes("more:"), "no overflow line when nothing overflows");
   assert.ok(fits.includes("- alpha: a") && fits.includes("- beta: b"));
 });
 
 test("index truncates a detail description at a word boundary, visibly", () => {
   const words = Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ");
   const index = renderSkillsIndex(
-    new Map([["long", { name: "long", description: words, body: "", meta: {} }]]),
+    new Map([
+      ["long", { name: "long", description: words, body: "", meta: {} }],
+    ]),
     { maxEntries: 10, maxChars: 10_000 },
   );
   const line = index.split("\n").at(-1) ?? "";
@@ -197,8 +210,16 @@ test("a tiny char budget still names every skill and states where the bodies are
 test("a duplicate frontmatter name inside one root is reported, not silent", async () => {
   const r = await root();
   const dir = join(r, "skills");
-  await writeSkill(dir, "alpha", `---\nname: shared\ndescription: first\n---\nb1`);
-  await writeSkill(dir, "beta", `---\nname: shared\ndescription: second\n---\nb2`);
+  await writeSkill(
+    dir,
+    "alpha",
+    `---\nname: shared\ndescription: first\n---\nb1`,
+  );
+  await writeSkill(
+    dir,
+    "beta",
+    `---\nname: shared\ndescription: second\n---\nb2`,
+  );
   const problems: string[] = [];
   const skills = await loadSkills("no-such-dir", r, [dir], problems);
   // One of the two directories lost its slot: `shared` exists once, not twice.
@@ -240,7 +261,8 @@ test("the shipped index carries every SKILL.md on disk within the default caps",
     .filter((line) => line.startsWith("all: ") || line.startsWith("  "))
     .join(" ")
     .replace(/\s+/g, " ");
-  for (const name of onDisk) assert.ok(roster.includes(name), `${name} in roster`);
+  for (const name of onDisk)
+    assert.ok(roster.includes(name), `${name} in roster`);
   // Pinned to the real budget: one more skill cannot push the fixed parts past
   // the cap unnoticed, and with maxEntries at 80 the entry cap is not what
   // decides what shows.
