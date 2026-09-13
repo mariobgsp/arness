@@ -35,6 +35,7 @@ export interface ArnessConfig {
   search: SearchConfig;
   agents: AgentsConfig;
   skills: SkillsConfig;
+  memory: MemoryConfig;
   mcp: McpConfig;
   lsp: LspConfig;
   model: string;
@@ -90,6 +91,23 @@ export interface SkillsConfig {
   maxIndexChars: number;
 }
 
+/** A foreign store to import facts from once, at session start. Off by default:
+ *  nothing outside arness's own state directory is read unless configured. */
+export interface MemoryAdoptConfig {
+  /** Human label; `"user"` imports into USER.md, anything else into MEMORY.md. */
+  name: string;
+  path: string;
+  mode: "read" | "readwrite";
+}
+
+export interface MemoryConfig {
+  /** Hard per-target character caps. The cap is the consolidation engine: an
+   *  over-budget write is refused, never truncated. */
+  memoryCap: number;
+  userCap: number;
+  adopt: MemoryAdoptConfig[];
+}
+
 export interface McpServerConfig {
   command: string;
   args: string[];
@@ -140,6 +158,11 @@ const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
     skillsDir: "~/.config/arness/skills",
     maxEntries: 40,
     maxIndexChars: 4000,
+  },
+  memory: {
+    memoryCap: 2200,
+    userCap: 1375,
+    adopt: [],
   },
   mcp: { servers: {} },
   lsp: { servers: {}, defaultIdleMs: null },
@@ -202,6 +225,7 @@ function mergeFile(
     search: { ...base.search },
     agents: { ...base.agents },
     skills: { ...base.skills },
+    memory: { ...base.memory, adopt: base.memory.adopt.map((a) => ({ ...a })) },
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
@@ -485,6 +509,48 @@ function mergeFile(
     skillsInt("maxEntries");
     skillsInt("maxIndexChars");
   }
+  if (raw.memory !== undefined) {
+    if (!isRecord(raw.memory))
+      throw new ConfigError(`bad config ${path}: "memory" must be an object`);
+    const m = raw.memory;
+    const memoryInt = (key: "memoryCap" | "userCap"): void => {
+      const v = m[key];
+      if (v === undefined) return;
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0)
+        throw new ConfigError(
+          `bad config ${path}: "memory.${key}" must be a positive finite number`,
+        );
+      out.memory[key] = v;
+    };
+    memoryInt("memoryCap");
+    memoryInt("userCap");
+    if (m.adopt !== undefined) {
+      if (!Array.isArray(m.adopt))
+        throw new ConfigError(
+          `bad config ${path}: "memory.adopt" must be an array`,
+        );
+      for (const entry of m.adopt) {
+        if (!isRecord(entry))
+          throw new ConfigError(
+            `bad config ${path}: "memory.adopt[]" must be an object`,
+          );
+        if (typeof entry.name !== "string" || entry.name === "")
+          throw new ConfigError(
+            `bad config ${path}: "memory.adopt[].name" must be a non-empty string`,
+          );
+        if (typeof entry.path !== "string" || entry.path === "")
+          throw new ConfigError(
+            `bad config ${path}: "memory.adopt[].path" must be a non-empty string`,
+          );
+        const mode = entry.mode ?? "read";
+        if (mode !== "read" && mode !== "readwrite")
+          throw new ConfigError(
+            `bad config ${path}: "memory.adopt[].mode" must be read|readwrite`,
+          );
+        out.memory.adopt.push({ name: entry.name, path: entry.path, mode });
+      }
+    }
+  }
   if (raw.theme !== undefined) {
     if (!isRecord(raw.theme))
       throw new ConfigError(`bad config ${path}: "theme" must be an object`);
@@ -509,6 +575,7 @@ function applyEnv(
     search: { ...base.search },
     agents: { ...base.agents },
     skills: { ...base.skills },
+    memory: { ...base.memory },
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
@@ -544,6 +611,18 @@ function applyEnv(
         `bad env ARNESS_SKILLS_MAX_INDEX_CHARS: not a number`,
       );
     out.skills.maxIndexChars = n;
+  }
+  if (env.ARNESS_MEMORY_CAP) {
+    const n = Number(env.ARNESS_MEMORY_CAP);
+    if (!Number.isFinite(n))
+      throw new ConfigError(`bad env ARNESS_MEMORY_CAP: not a number`);
+    out.memory.memoryCap = n;
+  }
+  if (env.ARNESS_USER_MEMORY_CAP) {
+    const n = Number(env.ARNESS_USER_MEMORY_CAP);
+    if (!Number.isFinite(n))
+      throw new ConfigError(`bad env ARNESS_USER_MEMORY_CAP: not a number`);
+    out.memory.userCap = n;
   }
   return out;
 }

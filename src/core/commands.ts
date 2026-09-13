@@ -17,6 +17,7 @@ export const SLASH_COMMANDS = [
   "/savings",
   "/theme",
   "/skill",
+  "/memory",
 ] as const;
 
 export interface ExtCommandContext {
@@ -74,6 +75,7 @@ export function helpText(extra?: ExtCommandTable): string {
     "/savings — optimizer totals from the ledger",
     "/theme [auto|dark|light] — show or set the theme mode",
     "/skill <name> — print one skill body on demand (bodies never auto-inject)",
+    "/memory — stored facts with entry counts and budget used (injected snapshot is frozen per session)",
   ];
   if (extra) {
     for (const [name, rec] of [...extra.entries()].sort((a, b) =>
@@ -93,6 +95,9 @@ export interface CommandDeps {
   /** Skill-body reader, wired to the frozen session snapshot. Bodies are
    *  returned only on explicit `/skill <name>` demand, never injected. */
   readSkill?: (name: string) => Promise<string | null>;
+  /** `/memory`: the stored facts plus the budget they use, wired to the
+   *  capability's own reporter. */
+  memoryReport?: () => string;
 }
 
 /** Run a parsed slash command. Validates everything BEFORE touching the log, so
@@ -180,6 +185,13 @@ export async function runLocal(
       if (body === null)
         throw new CommandError(`/skill: unknown skill ${name}`);
       return { output: body, quit: false };
+    }
+    case "/memory": {
+      if (cmd.args.length > 0)
+        throw new CommandError("/memory takes no arguments");
+      if (!deps.memoryReport)
+        throw new CommandError("/memory: no memory store loaded");
+      return { output: deps.memoryReport(), quit: false };
     }
     default: {
       if (extra) {

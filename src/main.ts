@@ -7,11 +7,18 @@
 
 import { parseArgs } from "node:util";
 import { realpathSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { loadConfig, resolveLimits, type ArnessConfig } from "./core/config.ts";
 import { createCoalescer } from "./core/render.ts";
 import { openSession, sessionDir } from "./core/session.ts";
+import { loadSkills, renderSkillsIndex, type Skill } from "./core/skills.ts";
+import {
+  assembleSystemPrompt,
+  findProjectAgents,
+  readTextOrEmpty,
+} from "./core/system-prompt.ts";
 import { formatCount, formatTotals, formatTurnLine } from "./core/tokens.ts";
 import { buildRequest, humanBytes } from "./optimizer/index.ts";
 import {
@@ -36,6 +43,7 @@ import {
   stopAgentCapability,
 } from "./capabilities/agents.ts";
 import { startTodoCapability } from "./capabilities/todo.ts";
+import { startMemoryCapability } from "./capabilities/memory.ts";
 import { bashTool } from "./tools/bash.ts";
 import { editTool, readTool, writeTool } from "./tools/fs.ts";
 import { ToolRegistry } from "./tools/registry.ts";
@@ -57,12 +65,46 @@ const VERSION = "0.0.0";
 /**
  * Deterministic by construction: no timestamp, no date, no session counter.
  * A per-turn timestamp here would invalidate the prompt prefix every request.
- * Wave 2 replaces this with `core/system-prompt.ts` (prose + AGENTS.md + skills).
+ * This is the PROSE part only — the session prompt is assembled once by
+ * `composeSystemPrompt` below (prose + AGENTS.md + skills index + memory).
  */
 const DEFAULT_SYSTEM_PROMPT = `You are arness, a local coding harness running on the user's machine.
 Use the tools to inspect the filesystem and run commands instead of guessing.
 Answer in the user's language, keep it short, and do not narrate tool use.
 ${SEARCH_SYSTEM_NOTE}`;
+
+/**
+ * The session's ONE system prompt. Assembled once at session start and passed
+ * unchanged to every loop the session runs — print, TUI, and child agents.
+ * Re-composing per turn (re-reading memory, rescanning skills) would shift the
+ * cached prefix on every write and the optimizer would report it as a cache
+ * break, correctly.
+ */
+export async function composeSystemPrompt(
+  cfg: ArnessConfig,
+  skills: Map<string, Skill>,
+  memory: string,
+): Promise<string> {
+  return assembleSystemPrompt({
+    prose: DEFAULT_SYSTEM_PROMPT,
+    globalAgents: await readTextOrEmpty(join(cfg.configDir, "AGENTS.md")),
+    projectAgents: await findProjectAgents(cfg.cwd),
+    skillsIndex: renderSkillsIndex(skills, {
+      maxEntries: cfg.skills.maxEntries,
+      maxChars: cfg.skills.maxIndexChars,
+    }),
+    ponytail: "",
+    memory,
+  });
+}
+
+/** `/skill <name>` reader over the frozen map: full bodies on explicit demand
+ *  only, never injected into the prompt. */
+export function skillReader(
+  skills: Map<string, Skill>,
+): (name: string) => Promise<string | null> {
+  return async (name) => skills.get(name)?.body ?? null;
+}
 
 export const USAGE = `arness — a local AI coding harness
 
@@ -155,6 +197,12 @@ export function buildRegistry(): ToolRegistry {
     registry.register(tool);
   }
   return registry;
+}
+
+/** The store lives under the state dir, never anywhere else: the only writer
+ *  of an arness-owned memory file is this harness. */
+export function memoryDir(cfg: ArnessConfig): string {
+  return join(cfg.stateDir, "memory");
 }
 
 export interface ExtSystem {
@@ -326,6 +374,18 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
   // Core, not an extension, so it starts outside the try: the todo list is a
   // session-level facility and a failing MCP server must not take it down.
   const todo = startTodoCapability(session, registry);
+  // Skills and memory are loaded ONCE, here: the same frozen map feeds both the
+  // prompt and `/skill`, and memory's snapshot is frozen for the whole session.
+  const skills = await loadSkills(cfg.skills.skillsDir, cfg.cwd);
+  const memory = await startMemoryCapability(cfg.memory, registry, {
+    session,
+    dir: memoryDir(cfg),
+  });
+  const systemPrompt = await composeSystemPrompt(
+    cfg,
+    skills,
+    memory.snapshot(),
+  );
   try {
     mcp = await startMcpServers(cfg.mcp, registry);
     lsp = await startLspServers(cfg.lsp, registry);
@@ -339,7 +399,7 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
       config: cfg,
       cwd: cfg.cwd,
       ledgerPath: ledgerPath(cfg.stateDir),
-      systemPrompt: DEFAULT_SYSTEM_PROMPT,
+      systemPrompt,
     });
     const ext = cli.noExt ? null : buildExtSystem(cfg, session.id, registry);
     extForTui = ext;
@@ -360,9 +420,11 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
         registry,
         config: cfg,
         ledgerPath: ledgerPath(cfg.stateDir),
-        systemPrompt: DEFAULT_SYSTEM_PROMPT,
+        systemPrompt,
         contextWindow: limits.contextWindow,
         themeMode: cfg.theme.mode,
+        readSkill: skillReader(skills),
+        memoryReport: () => memory.report(),
         ...(ext ? { extCommands: ext.commands } : {}),
         ...(ext ? { ext: ext.gate } : {}),
       },
@@ -380,6 +442,7 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
     if (lsp !== undefined) await stopLspServers(lsp);
     if (mcp !== undefined) await stopMcpServers(mcp);
     todo.stop();
+    memory.stop();
   }
 }
 
@@ -403,6 +466,16 @@ async function runPrint(
   // Print mode runs one turn then exits, so the manager is not tracked for
   // cleanup the way the interactive path's capabilities are.
   startTodoCapability(session, registry);
+  const skills = await loadSkills(cfg.skills.skillsDir, cfg.cwd);
+  const memory = await startMemoryCapability(cfg.memory, registry, {
+    session,
+    dir: memoryDir(cfg),
+  });
+  const systemPrompt = await composeSystemPrompt(
+    cfg,
+    skills,
+    memory.snapshot(),
+  );
   const mcp = await startMcpServers(cfg.mcp, registry);
   const lsp = await startLspServers(cfg.lsp, registry);
   const provider = createOpenAIProvider({
@@ -416,7 +489,7 @@ async function runPrint(
     config: cfg,
     cwd: cfg.cwd,
     ledgerPath: ledgerPath(cfg.stateDir),
-    systemPrompt: DEFAULT_SYSTEM_PROMPT,
+    systemPrompt,
   });
   const ext = cli.noExt ? null : buildExtSystem(cfg, session.id, registry);
   if (ext) {
@@ -443,7 +516,7 @@ async function runPrint(
       optimizeOptions(cfg, {
         // the same calibration a real turn uses, so the printed clamp is honest
         estimateRatio: await calibrationRatio(ledgerPath(cfg.stateDir)),
-        systemPrompt: DEFAULT_SYSTEM_PROMPT,
+        systemPrompt,
         tools: registry.specs(),
       }),
     );
@@ -518,7 +591,7 @@ async function runPrint(
       config: cfg,
       cwd: cfg.cwd,
       ledgerPath: ledgerPath(cfg.stateDir),
-      systemPrompt: DEFAULT_SYSTEM_PROMPT,
+      systemPrompt,
       signal: controller.signal,
       ...(ext ? { ext: ext.gate } : {}),
       emit: (event) => {
@@ -569,6 +642,7 @@ async function runPrint(
       await stopSearchCapability(search);
       await stopLspServers(lsp);
       await stopMcpServers(mcp);
+      memory.stop();
     },
   );
 

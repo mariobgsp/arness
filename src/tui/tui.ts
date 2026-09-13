@@ -318,6 +318,11 @@ export interface TuiDeps {
   systemPrompt: string;
   contextWindow: number;
   themeMode: ThemeMode;
+  /** Frozen skill map reader, same one print mode uses. Without it `/skill`
+   *  has nothing to resolve against. */
+  readSkill?: (name: string) => Promise<string | null>;
+  /** `/memory` reporter, owned by the memory capability. */
+  memoryReport?: () => string;
   onThemeMode?: (mode: ThemeMode) => void;
   /** Extension slash commands, dispatched after the builtins. */
   extCommands?: ExtCommandTable;
@@ -536,6 +541,10 @@ export async function startTui(
                   themeMode = m;
                   deps.onThemeMode?.(m);
                 },
+                ...(deps.readSkill ? { readSkill: deps.readSkill } : {}),
+                ...(deps.memoryReport
+                  ? { memoryReport: deps.memoryReport }
+                  : {}),
               },
               deps.extCommands,
             );
