@@ -98,7 +98,7 @@ export function parseStore(text: string, target: MemoryTarget): MemoryEntry[] {
         ? {
             session: m[1] ?? "",
             branch: m[2] ?? "",
-            event: m[3] ?? "",
+            event: m[3] === "-" ? null : (m[3] ?? ""),
             tool: m[4] ?? "",
           }
         : null;
