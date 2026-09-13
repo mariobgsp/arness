@@ -95,20 +95,44 @@ test("index caps entries and chars with an overflow line, never bodies", async (
     maxChars: 4000,
   });
   assert.ok(index.startsWith(`## Skills (${total})`));
-  assert.match(
-    index,
-    new RegExp(`- \\.\\.\\. \\(\\+${total - 40} more, read SKILL\\.md\\)`),
+  // Neither cap is assumed to bite first: count what was rendered and check the
+  // index accounts for every entry (nothing silently dropped).
+  const shown = index
+    .split("\n")
+    .filter((line) => line.startsWith("- ") && !line.startsWith("- ...")).length;
+  const overflow = /- \.\.\. \(\+(\d+) more, read SKILL\.md\)/.exec(index);
+  assert.ok(shown < total, "the cap binds: some entries overflow");
+  assert.ok(overflow, "an overflowing index carries the remainder line");
+  assert.equal(shown + Number(overflow[1]), total);
+  // Entry lines are the alphabetically-first names, in order, and a fixture
+  // skill only shows once the cap lets it through.
+  assert.deepEqual(
+    index
+      .split("\n")
+      .slice(1)
+      .filter((line) => line.startsWith("- ") && !line.startsWith("- ..."))
+      .map((line) => line.slice(2, line.indexOf(": "))),
+    [...skills.keys()].sort().slice(0, shown),
   );
   assert.ok(!index.includes("SECRET-BODY"));
   assert.ok(index.length <= 4000);
-  assert.ok(index.includes("- skill-00: desc 0"));
+  const fits = renderSkillsIndex(
+    new Map([
+      ["alpha", { name: "alpha", description: "a", body: "", meta: {} }],
+      ["beta", { name: "beta", description: "b", body: "", meta: {} }],
+    ]),
+    { maxEntries: 40, maxChars: 4000 },
+  );
+  assert.ok(!fits.includes("more, read SKILL.md"), "no overflow line when nothing overflows");
 });
 
 test("index sorts alpha and fits a tiny char budget", () => {
-  const skills = new Map([
-    { name: "zeta", description: "z", body: "", meta: {} },
-    { name: "alpha", description: "a", body: "", meta: {} },
-  ].map((s) => [s.name, s] as const));
+  const skills = new Map(
+    [
+      { name: "zeta", description: "z", body: "", meta: {} },
+      { name: "alpha", description: "a", body: "", meta: {} },
+    ].map((s) => [s.name, s] as const),
+  );
   const index = renderSkillsIndex(skills, { maxEntries: 40, maxChars: 30 });
   assert.ok(index.startsWith("## Skills (2)"));
   assert.ok(index.length <= 60); // header + one overflow line only
@@ -181,7 +205,10 @@ test("/skill cats one body on demand, unknown stays an error", async () => {
 
 test("/skill without a reader is an error, never an inject", async () => {
   const deps = await skillDeps();
-  await assert.rejects(runLocal(parseSlash("/skill alpha")!, deps), /no skills/);
+  await assert.rejects(
+    runLocal(parseSlash("/skill alpha")!, deps),
+    /no skills/,
+  );
 });
 
 test("config carries skills defaults, file merge, and env", async () => {
