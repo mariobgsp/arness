@@ -323,6 +323,11 @@ export interface TuiDeps {
   readSkill?: (name: string) => Promise<string | null>;
   /** `/memory` reporter, owned by the memory capability. */
   memoryReport?: () => string;
+  /** `/learn`: run a review now and return its report. */
+  learnRun?: () => Promise<string>;
+  /** After every completed turn: the review capability's cadence hook. Returns
+   *  the one line to show when a review ran ("" when none did). */
+  reviewTurn?: (ok: boolean) => Promise<string>;
   /** Called once per turn: the memory capability's per-turn refusal cap is
    *  per-turn, so it must not wedge the session across turns. */
   memoryTurn?: () => void;
@@ -452,6 +457,15 @@ export async function startTui(
       if (result.usage.model !== "") status.model = result.usage.model;
       out.push("\n");
       sink.line(formatTotals(result.totals));
+      // Cadence-gated auto-learn, opt-in and off by default: nothing is forked
+      // and no token is spent until review.everyTurns or review.onSessionEnd
+      // asks for it. An aborted or failed turn is never reviewed.
+      if (deps.reviewTurn) {
+        const report = await deps.reviewTurn(
+          !result.aborted && result.error === null,
+        );
+        if (report !== "") sink.line(report);
+      }
     } finally {
       status.busy = false;
       controller = null;
@@ -549,6 +563,7 @@ export async function startTui(
                 ...(deps.memoryReport
                   ? { memoryReport: deps.memoryReport }
                   : {}),
+                ...(deps.learnRun ? { learnRun: deps.learnRun } : {}),
               },
               deps.extCommands,
             );

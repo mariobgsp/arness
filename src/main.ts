@@ -48,6 +48,11 @@ import {
   type TodoGuardManager,
 } from "./capabilities/todo-guard.ts";
 import { startMemoryCapability } from "./capabilities/memory.ts";
+import {
+  formatReview,
+  startReviewCapability,
+  type ReviewOutcome,
+} from "./capabilities/review.ts";
 import { bashTool } from "./tools/bash.ts";
 import { editTool, readTool, writeTool } from "./tools/fs.ts";
 import { ToolRegistry } from "./tools/registry.ts";
@@ -213,6 +218,20 @@ export function buildRegistry(): ToolRegistry {
  *  of an arness-owned memory file is this harness. */
 export function memoryDir(cfg: ArnessConfig): string {
   return join(cfg.stateDir, "memory");
+}
+
+/** A review the operator did not ask for speaks once on stderr; a skip (the
+ *  common case, and the whole default configuration) says nothing. */
+async function noticeReview(
+  run: () => Promise<ReviewOutcome | null>,
+): Promise<void> {
+  try {
+    const outcome = await run();
+    if (outcome !== null && outcome.status !== "skipped")
+      console.error(`arness: ${formatReview(outcome)}`);
+  } catch {
+    // a review never fails the run that triggered it
+  }
 }
 
 export interface ExtSystem {
@@ -404,6 +423,17 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
     skills,
     memory.snapshot(),
   );
+  // Auto-learn is off by default: with review.everyTurns 0 and onSessionEnd
+  // false this manager never forks and never spends a token.
+  const review = startReviewCapability(cfg.review, {
+    session,
+    provider: createOpenAIProvider({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey }),
+    registry,
+    memory,
+    config: cfg,
+    systemPrompt,
+    ledgerPath: ledgerPath(cfg.stateDir),
+  });
   try {
     mcp = await startMcpServers(cfg.mcp, registry);
     lsp = await startLspServers(cfg.lsp, registry);
@@ -446,12 +476,22 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
         readSkill: skillReader(skills),
         memoryReport: () => memory.report(),
         memoryTurn: () => memory.newTurn(),
+        learnRun: async () => formatReview(await review.run("manual")),
+        reviewTurn: async (ok: boolean) => {
+          const outcome = await review.turnDone(ok);
+          return outcome === null || outcome.status === "skipped"
+            ? ""
+            : formatReview(outcome);
+        },
         ...(ext ? { extCommands: ext.commands } : {}),
         ...(ext ? { ext: ext.gate } : {}),
       },
       { debug: cli.debug, verbose: cli.debug },
     );
   } finally {
+    // Before any capability is stopped: the review writes through the memory
+    // tools, which `memory.stop()` is about to unregister.
+    await noticeReview(() => review.sessionEnd());
     if (extForTui !== undefined && extForTui !== null) {
       await extForTui.bus.emit("session_end", {
         sessionId: session.id,
@@ -505,11 +545,24 @@ async function runPrint(
     skills,
     memory.snapshot(),
   );
+  // Print mode is one turn: the interactive cadence has nothing to count, so
+  // only the session-end trigger applies here. Off by default either way.
   const mcp = await startMcpServers(cfg.mcp, registry);
   const lsp = await startLspServers(cfg.lsp, registry);
   const provider = createOpenAIProvider({
     baseUrl: cfg.baseUrl,
     apiKey: cfg.apiKey,
+  });
+  // Print mode is one turn: the interactive cadence has nothing to count, so
+  // only the session-end trigger applies here. Off by default either way.
+  const review = startReviewCapability(cfg.review, {
+    session,
+    provider,
+    registry,
+    memory,
+    config: cfg,
+    systemPrompt,
+    ledgerPath: ledgerPath(cfg.stateDir),
   });
   const search = await startSearchCapability(cfg.search, registry);
   const agents = await startAgentCapability(cfg.agents, registry, {
@@ -678,6 +731,8 @@ async function runPrint(
       await stopLspServers(lsp);
       await stopMcpServers(mcp);
       if (guard !== undefined) guard.stop();
+      // Before memory.stop(): the review's only writable tool is memory's.
+      await noticeReview(() => review.sessionEnd());
       memory.stop();
     },
   );
