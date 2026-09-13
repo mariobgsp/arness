@@ -1,0 +1,30 @@
+{
+  "query": "arness fixture query",
+  "results": [
+    {
+      "title": "Fixture result one",
+      "url": "https://example.com/one",
+      "description": "First canned snippet for the offline search fixture."
+    },
+    {
+      "title": "Fixture result two",
+      "url": "https://example.com/two",
+      "description": "Second canned snippet for the offline search fixture."
+    },
+    {
+      "title": "Fixture result three",
+      "url": "https://example.com/three",
+      "description": "Third canned snippet for the offline search fixture."
+    },
+    {
+      "title": "Fixture result four",
+      "url": "https://example.com/four",
+      "description": "Fourth canned snippet for the offline search fixture."
+    },
+    {
+      "title": "Fixture result five",
+      "url": "https://example.com/five",
+      "description": "Fifth canned snippet for the offline search fixture."
+    }
+  ]
+}

@@ -25,6 +25,15 @@ import {
 import { createOpenAIProvider } from "./providers/openai.ts";
 import { startMcpServers, stopMcpServers } from "./capabilities/mcp.ts";
 import { startLspServers, stopLspServers } from "./capabilities/lsp.ts";
+import {
+  SEARCH_SYSTEM_NOTE,
+  startSearchCapability,
+  stopSearchCapability,
+} from "./capabilities/search.ts";
+import {
+  startAgentCapability,
+  stopAgentCapability,
+} from "./capabilities/agents.ts";
 import { bashTool } from "./tools/bash.ts";
 import { editTool, readTool, writeTool } from "./tools/fs.ts";
 import { ToolRegistry } from "./tools/registry.ts";
@@ -39,7 +48,8 @@ const VERSION = "0.0.0";
  */
 const DEFAULT_SYSTEM_PROMPT = `You are arness, a local coding harness running on the user's machine.
 Use the tools to inspect the filesystem and run commands instead of guessing.
-Answer in the user's language, keep it short, and do not narrate tool use.`;
+Answer in the user's language, keep it short, and do not narrate tool use.
+${SEARCH_SYSTEM_NOTE}`;
 
 export const USAGE = `arness — a local AI coding harness
 
@@ -242,9 +252,23 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
   // server 1 spawned, the finally still stops it instead of orphaning it.
   let mcp: Awaited<ReturnType<typeof startMcpServers>> | undefined;
   let lsp: Awaited<ReturnType<typeof startLspServers>> | undefined;
+  let search: Awaited<ReturnType<typeof startSearchCapability>> | undefined;
+  let agents: Awaited<ReturnType<typeof startAgentCapability>> | undefined;
   try {
     mcp = await startMcpServers(cfg.mcp, registry);
     lsp = await startLspServers(cfg.lsp, registry);
+    search = await startSearchCapability(cfg.search, registry);
+    agents = await startAgentCapability(cfg.agents, registry, {
+      session,
+      provider: createOpenAIProvider({
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+      }),
+      config: cfg,
+      cwd: cfg.cwd,
+      ledgerPath: ledgerPath(cfg.stateDir),
+      systemPrompt: DEFAULT_SYSTEM_PROMPT,
+    });
     return await startTui(
       {
         session,
@@ -262,6 +286,8 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
       { debug: cli.debug, verbose: cli.debug },
     );
   } finally {
+    if (agents !== undefined) await stopAgentCapability(agents);
+    if (search !== undefined) await stopSearchCapability(search);
     if (lsp !== undefined) await stopLspServers(lsp);
     if (mcp !== undefined) await stopMcpServers(mcp);
   }
@@ -286,12 +312,27 @@ async function runPrint(
   const registry = buildRegistry();
   const mcp = await startMcpServers(cfg.mcp, registry);
   const lsp = await startLspServers(cfg.lsp, registry);
+  const provider = createOpenAIProvider({
+    baseUrl: cfg.baseUrl,
+    apiKey: cfg.apiKey,
+  });
+  const search = await startSearchCapability(cfg.search, registry);
+  const agents = await startAgentCapability(cfg.agents, registry, {
+    session,
+    provider,
+    config: cfg,
+    cwd: cfg.cwd,
+    ledgerPath: ledgerPath(cfg.stateDir),
+    systemPrompt: DEFAULT_SYSTEM_PROMPT,
+  });
   const tools = registry
     .specs()
     .map((t) => t.name)
     .join(", ");
 
   if (cli.dryRun) {
+    await stopAgentCapability(agents);
+    await stopSearchCapability(search);
     await stopLspServers(lsp);
     await stopMcpServers(mcp);
     await session.appendEvent("user_message", { text: prompt });
@@ -364,10 +405,7 @@ async function runPrint(
 
   const result = await runTurnWithCleanup(
     {
-      provider: createOpenAIProvider({
-        baseUrl: cfg.baseUrl,
-        apiKey: cfg.apiKey,
-      }),
+      provider,
       session,
       registry,
       config: cfg,
@@ -413,6 +451,8 @@ async function runPrint(
       out.stop();
       status.stop();
       process.off("SIGINT", onSigint);
+      await stopAgentCapability(agents);
+      await stopSearchCapability(search);
       await stopLspServers(lsp);
       await stopMcpServers(mcp);
     },

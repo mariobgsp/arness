@@ -1,0 +1,276 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, execFile } from "node:child_process";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { loadConfig } from "../src/core/config.ts";
+import { openSession } from "../src/core/session.ts";
+import { createOpenAIProvider } from "../src/providers/openai.ts";
+import {
+  startAgentCapability,
+  stopAgentCapability,
+  loadRoles,
+  parseRoleFile,
+  DEPTH_VAR,
+  type AgentChildInput,
+} from "../src/capabilities/agents.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const fixture = join(here, "fixtures", "fake-child-agent.mjs");
+const execFileAsync = promisify(execFile);
+
+async function harness() {
+  const root = await mkdtemp(join(tmpdir(), "arness-agents-"));
+  const dirs = {
+    configDir: join(root, "config"),
+    stateDir: join(root, "state"),
+  };
+  const config = await loadConfig({ env: {}, cwd: root, dirs });
+  const session = await openSession({ dir: join(root, "sessions"), cwd: root });
+  const provider = createOpenAIProvider({
+    baseUrl: config.baseUrl,
+    apiKey: "x",
+  });
+  return { root, config, session, provider };
+}
+
+/** Piped-JSON child double: writes the input to the fixture's stdin, reads one
+ *  JSON line back. Aborts (task timeout or caller cancel) SIGKILLs the fixture,
+ *  so a hanging child leaves no orphan. */
+function fixtureChild(
+  modes: string[] = [],
+): (input: AgentChildInput) => Promise<string> {
+  return (input) =>
+    new Promise<string>((resolve, reject) => {
+      const child = spawn(process.execPath, [fixture, ...modes], {
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      let out = "";
+      let settled = false;
+      const done = (fn: () => void): void => {
+        if (!settled) {
+          settled = true;
+          fn();
+        }
+      };
+      const onAbort = (): void => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already gone
+        }
+        done(() => reject(new Error("aborted")));
+      };
+      input.signal.addEventListener("abort", onAbort, { once: true });
+      child.stdout.on("data", (c: Buffer) => {
+        out += c.toString("utf8");
+      });
+      child.on("error", (err) => {
+        input.signal.removeEventListener("abort", onAbort);
+        done(() => reject(err));
+      });
+      child.on("close", (code) => {
+        input.signal.removeEventListener("abort", onAbort);
+        if (input.signal.aborted) {
+          done(() => reject(new Error("aborted")));
+          return;
+        }
+        if (code !== 0) {
+          done(() => reject(new Error(`fixture exit ${code}`)));
+          return;
+        }
+        done(() => resolve(out));
+      });
+      child.stdin.write(
+        JSON.stringify({ prompt: input.prompt, role: input.role.name }),
+      );
+      child.stdin.end();
+    });
+}
+
+async function orphans(): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync("ps", ["-eo", "args"]);
+    return stdout
+      .split("\n")
+      .filter((l) => l.includes("fake-child-agent") && !l.includes("grep"))
+      .join("\n");
+  } catch {
+    return "";
+  }
+}
+
+test("parent task returns a child JSON summary", async () => {
+  const h = await harness();
+  const registry = new ToolRegistry();
+  const mgr = await startAgentCapability(h.config.agents, registry, {
+    session: h.session,
+    provider: h.provider,
+    config: h.config,
+    cwd: h.root,
+    runChild: fixtureChild([]),
+  });
+  const out = await registry.run(
+    "task",
+    { description: "say hi", prompt: "hello parent" },
+    { cwd: h.root },
+  );
+  assert.equal(out.ok, true);
+  assert.match(
+    out.output,
+    /\[untrusted agent: explore depth 1 fetched .*\[\/untrusted\]/s,
+  );
+  assert.match(out.output, /child summary for role=explore/);
+  const meta = out.meta as { role: string; depth: number };
+  assert.equal(meta.role, "explore");
+  assert.equal(meta.depth, 1);
+  await stopAgentCapability(mgr);
+});
+
+test("a child calling task gets a hidden-tool error, never a spawn", async () => {
+  const prev = process.env[DEPTH_VAR];
+  process.env[DEPTH_VAR] = "1";
+  try {
+    const h = await harness();
+    const registry = new ToolRegistry();
+    const mgr = await startAgentCapability(h.config.agents, registry, {
+      session: h.session,
+      provider: h.provider,
+      config: h.config,
+      cwd: h.root,
+      runChild: fixtureChild([]),
+    });
+    assert.equal(registry.has("task"), false);
+    const out = await registry.run(
+      "task",
+      { description: "x", prompt: "y" },
+      { cwd: h.root },
+    );
+    assert.equal(out.ok, false);
+    assert.match(out.output, /unknown tool: task/);
+    await stopAgentCapability(mgr);
+  } finally {
+    if (prev === undefined) delete process.env[DEPTH_VAR];
+    else process.env[DEPTH_VAR] = prev;
+  }
+});
+
+test("--hang times out to ok:false with no orphan", async () => {
+  const h = await harness();
+  const registry = new ToolRegistry();
+  const mgr = await startAgentCapability(h.config.agents, registry, {
+    session: h.session,
+    provider: h.provider,
+    config: h.config,
+    cwd: h.root,
+    runChild: fixtureChild(["--hang"]),
+  });
+  const out = await registry.run(
+    "task",
+    { description: "hang", prompt: "never reply", timeoutMs: 500 },
+    { cwd: h.root },
+  );
+  assert.equal(out.ok, false);
+  assert.match(out.output, /timed out after 500ms/);
+  await stopAgentCapability(mgr);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(await orphans(), "");
+});
+
+test("--big-output truncates with a flag", async () => {
+  const h = await harness();
+  const registry = new ToolRegistry();
+  const mgr = await startAgentCapability(h.config.agents, registry, {
+    session: h.session,
+    provider: h.provider,
+    config: h.config,
+    cwd: h.root,
+    runChild: fixtureChild(["--big-output"]),
+  });
+  const out = await registry.run(
+    "task",
+    { description: "big", prompt: "go big" },
+    { cwd: h.root },
+  );
+  assert.equal(out.ok, true);
+  assert.equal((out.meta as { truncated: boolean }).truncated, true);
+  await stopAgentCapability(mgr);
+});
+
+test("roles load from seeds with foreign frontmatter keys in meta", async () => {
+  const h = await harness();
+  const roles = await loadRoles(h.config.agents.rolesDir, h.root);
+  assert.ok(roles.has("explore"));
+  assert.ok(roles.has("research"));
+  assert.equal(roles.get("explore")?.meta.owner, "arness");
+  assert.equal(roles.get("research")?.meta.audience, "developers");
+  assert.deepEqual(roles.get("explore")?.tools, ["read", "grep", "find", "ls"]);
+});
+
+test("role without frontmatter keeps filename and full body", () => {
+  const r = parseRoleFile("plain", "just a body");
+  assert.equal(r.name, "plain");
+  assert.equal(r.body, "just a body");
+  assert.deepEqual(r.meta, {});
+});
+
+test("oversized prompt fails pre-spawn, never spawns", async () => {
+  const h = await harness();
+  const registry = new ToolRegistry();
+  let spawned = false;
+  const mgr = await startAgentCapability(h.config.agents, registry, {
+    session: h.session,
+    provider: h.provider,
+    config: h.config,
+    cwd: h.root,
+    runChild: (_input) => {
+      spawned = true;
+      return Promise.resolve("{}");
+    },
+  });
+  const out = await registry.run(
+    "task",
+    { description: "big", prompt: "z".repeat(20_000) },
+    { cwd: h.root },
+  );
+  assert.equal(out.ok, false);
+  assert.match(out.output, /pre-spawn token budget/);
+  assert.equal(spawned, false);
+  await stopAgentCapability(mgr);
+});
+
+test("core collision skips with a log and keeps the capability alive", async () => {
+  const h = await harness();
+  const registry = new ToolRegistry();
+  registry.register({
+    name: "task",
+    description: "core task",
+    parameters: { type: "object", properties: {} },
+    source: "core",
+    run: async () => ({ ok: true, output: "core" }),
+  });
+  let logged = "";
+  const orig = console.error;
+  console.error = (msg: string): void => {
+    logged += String(msg);
+  };
+  try {
+    const mgr = await startAgentCapability(h.config.agents, registry, {
+      session: h.session,
+      provider: h.provider,
+      config: h.config,
+      cwd: h.root,
+      runChild: fixtureChild([]),
+    });
+    assert.match(logged, /skipping tool "task"/);
+    const out = await registry.run("task", {}, { cwd: h.root });
+    assert.equal(out.output, "core"); // core tool untouched
+    await stopAgentCapability(mgr);
+  } finally {
+    console.error = orig;
+  }
+});

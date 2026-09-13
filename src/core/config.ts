@@ -32,6 +32,8 @@ export interface OptimizerConfig {
 }
 
 export interface ArnessConfig {
+  search: SearchConfig;
+  agents: AgentsConfig;
   mcp: McpConfig;
   lsp: LspConfig;
   model: string;
@@ -60,6 +62,25 @@ export interface ThemeConfig {
 export interface NoticesConfig {
   /** Say so when a turn's prompt cache misses unexpectedly. */
   cacheMiss: boolean;
+}
+
+export interface SearchConfig {
+  provider: string;
+  apiKeyEnv: string;
+  /** Resolved from env at load; empty means the tool stays disabled. */
+  apiKey: string;
+  timeoutMs: number;
+  maxChars: number;
+  maxResults: number;
+}
+
+export interface AgentsConfig {
+  maxDepth: number;
+  maxParallel: number;
+  timeoutMs: number;
+  maxOutputChars: number;
+  maxChildTokens: number;
+  rolesDir: string;
 }
 
 export interface McpServerConfig {
@@ -92,6 +113,22 @@ export interface LspConfig {
 export class ConfigError extends Error {}
 
 const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
+  search: {
+    provider: "disabled",
+    apiKeyEnv: "ARNESS_BRAVE_KEY",
+    apiKey: "",
+    timeoutMs: 15_000,
+    maxChars: 4000,
+    maxResults: 5,
+  },
+  agents: {
+    maxDepth: 1,
+    maxParallel: 1,
+    timeoutMs: 120_000,
+    maxOutputChars: 8000,
+    maxChildTokens: 4000,
+    rolesDir: "~/.config/arness/roles",
+  },
   mcp: { servers: {} },
   lsp: { servers: {}, defaultIdleMs: null },
   model: "deepseek/deepseek-v4-flash",
@@ -150,6 +187,8 @@ function mergeFile(
     throw new ConfigError(`bad config ${path}: top level must be an object`);
   const out: ArnessConfig = {
     ...base,
+    search: { ...base.search },
+    agents: { ...base.agents },
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
@@ -342,6 +381,74 @@ function mergeFile(
       out.lsp.defaultIdleMs = raw.lsp.defaultIdleMs;
     }
   }
+  if (raw.search !== undefined) {
+    if (!isRecord(raw.search))
+      throw new ConfigError(`bad config ${path}: "search" must be an object`);
+    const s = raw.search;
+    if (s.provider !== undefined) {
+      if (typeof s.provider !== "string")
+        throw new ConfigError(
+          `bad config ${path}: "search.provider" must be a string`,
+        );
+      out.search.provider = s.provider;
+    }
+    if (s.apiKeyEnv !== undefined) {
+      if (typeof s.apiKeyEnv !== "string")
+        throw new ConfigError(
+          `bad config ${path}: "search.apiKeyEnv" must be a string`,
+        );
+      out.search.apiKeyEnv = s.apiKeyEnv;
+    }
+    const searchNum = (key: "timeoutMs" | "maxChars" | "maxResults"): void => {
+      const v = s[key];
+      if (v === undefined) return;
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0)
+        throw new ConfigError(
+          `bad config ${path}: "search.${key}" must be a positive finite number`,
+        );
+      out.search[key] = v;
+    };
+    searchNum("timeoutMs");
+    searchNum("maxChars");
+    searchNum("maxResults");
+    if (typeof s.apiKey === "string" && s.apiKey !== "")
+      throw new ConfigError(
+        `bad config ${path}: "search.apiKey" must not be set in the file (use the env name in apiKeyEnv)`,
+      );
+  }
+  if (raw.agents !== undefined) {
+    if (!isRecord(raw.agents))
+      throw new ConfigError(`bad config ${path}: "agents" must be an object`);
+    const a = raw.agents;
+    const agentsInt = (
+      key:
+        | "maxDepth"
+        | "maxParallel"
+        | "timeoutMs"
+        | "maxOutputChars"
+        | "maxChildTokens",
+    ): void => {
+      const v = a[key];
+      if (v === undefined) return;
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0)
+        throw new ConfigError(
+          `bad config ${path}: "agents.${key}" must be a positive finite number`,
+        );
+      out.agents[key] = v;
+    };
+    agentsInt("maxDepth");
+    agentsInt("maxParallel");
+    agentsInt("timeoutMs");
+    agentsInt("maxOutputChars");
+    agentsInt("maxChildTokens");
+    if (a.rolesDir !== undefined) {
+      if (typeof a.rolesDir !== "string")
+        throw new ConfigError(
+          `bad config ${path}: "agents.rolesDir" must be a string`,
+        );
+      out.agents.rolesDir = a.rolesDir;
+    }
+  }
   if (raw.theme !== undefined) {
     if (!isRecord(raw.theme))
       throw new ConfigError(`bad config ${path}: "theme" must be an object`);
@@ -363,10 +470,17 @@ function applyEnv(
 ): ArnessConfig {
   const out: ArnessConfig = {
     ...base,
+    search: { ...base.search },
+    agents: { ...base.agents },
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
   };
+  if (env.ARNESS_SEARCH_PROVIDER)
+    out.search.provider = env.ARNESS_SEARCH_PROVIDER;
+  // The key itself lives only in the named env var; its absence means the
+  // search tool stays disabled, never a crash. The value is never logged.
+  out.search.apiKey = env[out.search.apiKeyEnv] ?? "";
   if (env.ARNESS_MODEL) out.model = env.ARNESS_MODEL;
   if (env.ARNESS_PROVIDER) out.provider = env.ARNESS_PROVIDER;
   if (env.ARNESS_BASE_URL) out.baseUrl = env.ARNESS_BASE_URL;
