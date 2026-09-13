@@ -276,6 +276,7 @@ export interface MemoryManager {
   stop(): void;
   /** Frozen session-start block for the system prompt. Never re-read. */
   snapshot(): string;
+  /** Current stored entries for one target (live, not the frozen block). */
   facts(target: MemoryTarget): readonly MemoryEntry[];
   /** `/memory`: the stored facts, the count, and the budget used. */
   report(): string;
@@ -472,9 +473,8 @@ export async function startMemoryCapability(
     return lines.join("\n");
   }
 
-  /** The session's frozen entry list: built once here, then never re-read. */
-  const frozen: MemoryEntry[] = [...state.memory, ...state.user];
-  const frozenBlock = renderMemoryBlock(frozen);
+  /** The session's frozen inject block: built once, here, and never re-read. */
+  const frozenBlock = renderMemoryBlock([...state.memory, ...state.user]);
 
   function injected(): readonly MemoryEntry[] {
     return [...state.memory, ...state.user];
@@ -575,7 +575,9 @@ export async function startMemoryCapability(
       return frozenBlock;
     },
     facts(target: MemoryTarget): readonly MemoryEntry[] {
-      return frozen.filter((e) => e.target === target);
+      // Live on-disk state, not the frozen block: /memory and tests want the
+      // truth now; only the prompt must stay frozen (see snapshot()).
+      return [...state[target]];
     },
     report,
     newTurn(): void {
