@@ -69,11 +69,19 @@ import { ExtensionLoader } from "./ext/loader.ts";
 import type { ExtCommandTable } from "./core/commands.ts";
 import { bundledExtensionsDir, userExtensionsDir } from "./ext/types.ts";
 
-const VERSION =
-  typeof process.env.ARNESS_VERSION === "string" &&
-  process.env.ARNESS_VERSION !== ""
-    ? process.env.ARNESS_VERSION
-    : "0.0.0-dev";
+/** Release tag baked in at build time (`--define arnessVersion:"…"`).
+ *  Falls back to the env only for dev runs, where no build step exists. */
+declare const arnessVersion: string | undefined;
+
+function resolveVersion(): string {
+  if (typeof arnessVersion === "string" && arnessVersion !== "")
+    return arnessVersion;
+  const fromEnv = process.env.ARNESS_VERSION;
+  if (typeof fromEnv === "string" && fromEnv !== "") return fromEnv;
+  return "0.0.0-dev";
+}
+
+const VERSION = resolveVersion();
 
 /**
  * Deterministic by construction: no timestamp, no date, no session counter.

@@ -37,9 +37,9 @@ jobs:
       - name: build binary
         run: |
           if [ "${{ matrix.fmt }}" = "zip" ]; then
-            bun build --compile --target=${{ matrix.target }} ./src/main.ts --outfile dist/${{ matrix.asset }}.exe
+            bun build --compile --define arnessVersion:"'${{ github.ref_name }}'" --target=${{ matrix.target }} ./src/main.ts --outfile dist/${{ matrix.asset }}.exe
           else
-            bun build --compile --target=${{ matrix.target }} ./src/main.ts --outfile dist/${{ matrix.asset }}
+            bun build --compile --define arnessVersion:"'${{ github.ref_name }}'" --target=${{ matrix.target }} ./src/main.ts --outfile dist/${{ matrix.asset }}
           fi
       - name: pack archive
         run: |

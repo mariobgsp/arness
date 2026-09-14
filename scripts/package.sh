@@ -1,8 +1,10 @@
 #!/bin/sh
 # Build the single-binary release archives (local equivalent of CI release).
-# Usage: sh scripts/package.sh
+# Usage: sh scripts/package.sh [version]  (default stamps 0.0.0-dev)
 set -eu
 cd "$(dirname "$0")/.."
+
+STAMP="${1:-0.0.0-dev}"
 
 need() { command -v "$1" >/dev/null 2>&1 || {
   echo "package: missing $1" >&2
@@ -36,7 +38,7 @@ for spec in \
   else
     out="dist/$asset"
   fi
-  bun build --compile --target="$target" ./src/main.ts --outfile "$out"
+  bun build --compile --define "arnessVersion:'$STAMP'" --target="$target" ./src/main.ts --outfile "$out"
   mkdir -p "pkg-out/$asset"
   if [ "$fmt" = "zip" ]; then
     cp "$out" "pkg-out/$asset/arness.exe"
