@@ -1,13 +1,33 @@
 # arness
 
-A local, personal AI coding harness: CLI, self-contained, zero runtime
-dependencies. Spec of record: `CONTEXT.md` (vocabulary, locked decisions) and
+A lean, local AI coding harness: CLI + TUI, MCP/LSP, skills, extensions,
+and a token optimizer. Ships as a single binary — no runtime needed.
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mariobgsp/arness/master/install.sh | sh
+```
+
+Installs to `~/.local/share/arness` and links `~/.local/bin/arness`.
+Then, from anywhere:
+
+```sh
+arness                          # interactive TUI, new session
+arness -p "explain src/main.ts" # one turn, print, exit
+arness -p "..." --dry-run     # optimizer report, sends no request
+```
+
+Grab a specific version: `ARNESS_VERSION=v0.1.0 ... | sh`.
+Direct download: [releases](https://github.com/mariobgsp/arness/releases)
+(`arness-linux-x64.tar.gz`, `arness-linux-arm64.tar.gz`).
+
+Spec of record: `CONTEXT.md` (vocabulary, locked decisions) and
 `PLAN.md` (design, build sequence, risks).
 
-## Requirements
+## Develop
 
-- **node v26.8.1** — native TypeScript type-stripping. No build step, no bundler.
-- `typescript` is the only devDependency (used for `tsc --noEmit` only).
+Requirements (dev only): **node v26.8.1**, `bun` (for `node --run build`).
 
 ## Run
 
