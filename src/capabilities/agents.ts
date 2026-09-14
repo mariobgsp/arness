@@ -90,6 +90,11 @@ function expandHome(p: string): string {
 }
 
 function seedDir(): string {
+  // Compiled single-binary (bun build --compile): import.meta.url points
+  // inside $bunfs, so source-relative seeds don't exist; the installer lays
+  // assets/ next to the executable instead.
+  if (import.meta.url.includes("$bunfs"))
+    return join(dirname(process.execPath), "assets", "agents");
   return join(
     dirname(fileURLToPath(import.meta.url)),
     "..",

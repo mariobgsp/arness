@@ -14,7 +14,9 @@
     "test": "node --test test/*.test.ts test/ext/*.test.ts",
     "check": "node scripts/check-names.mjs",
     "smoke": "node scripts/smoke.mjs",
-    "verify": "node --run check && node --run typecheck && node --run test"
+    "verify": "node --run check && node --run typecheck && node --run test",
+    "build": "bun build --compile ./src/main.ts --outfile dist/arness-linux-x64",
+    "package": "sh scripts/package.sh"
   },
   "devDependencies": {
     "@types/node": "^22.20.2",

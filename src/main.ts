@@ -791,10 +791,19 @@ function isDirectRun(): boolean {
   const invoked = process.argv[1];
   if (invoked === undefined) return false;
   try {
-    return (
-      realpathSync(invoked) === realpathSync(fileURLToPath(import.meta.url))
-    );
+    if (realpathSync(invoked) === realpathSync(fileURLToPath(import.meta.url)))
+      return true;
   } catch {
-    return false;
+    // Compiled single-binary (bun build --compile): argv[1] and
+    // import.meta.url both point inside $bunfs, which has no on-disk file,
+    // so the compare above throws. No source file on disk means we ARE the
+    // bundle, not an import — run.
+    try {
+      realpathSync(fileURLToPath(import.meta.url));
+      return false;
+    } catch {
+      return true;
+    }
   }
+  return false;
 }

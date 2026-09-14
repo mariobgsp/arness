@@ -1,0 +1,44 @@
+name: release
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: bun-linux-x64
+            asset: arness-linux-x64
+          - target: bun-linux-arm64
+            asset: arness-linux-arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun build --compile --target=${{ matrix.target }} ./src/main.ts --outfile dist/${{ matrix.asset }}
+      - run: |
+          mkdir -p pkg
+          cp dist/${{ matrix.asset }} pkg/arness
+          cp -r assets pkg/assets
+          tar -czf ${{ matrix.asset }}.tar.gz -C pkg arness assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ./tars
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: tars/*/*.tar.gz
+          generate_release_notes: true
