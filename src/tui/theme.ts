@@ -16,8 +16,8 @@
  */
 
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { stateHomeDir } from "../core/config.ts";
 
 export const TOKENS = [
   "bg",
@@ -108,8 +108,7 @@ export interface LoadedTheme {
 }
 
 function stateDir(env: Record<string, string | undefined>): string {
-  const base = env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
-  return join(base, "omarchy");
+  return join(stateHomeDir(env), "omarchy");
 }
 
 function isTheme(x: unknown): x is Partial<Theme> {

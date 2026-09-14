@@ -6,7 +6,7 @@
  */
 
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, platform } from "node:os";
 import { join } from "node:path";
 
 export interface ModelLimits {
@@ -215,11 +215,31 @@ export interface ConfigDirs {
   stateDir: string;
 }
 
+/** OS-native state root: %LOCALAPPDATA% on Windows, XDG or ~/.local/state
+ *  elsewhere. Omarchy is Linux-only, so on other systems the omarchy lookup
+ *  under this root simply misses and the builtin theme wins. */
+export function stateHomeDir(
+  env: Record<string, string | undefined> = {},
+  os: string = platform(),
+): string {
+  if (os === "win32")
+    return env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local");
+  return env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+}
+
 export function defaultDirs(
   env: Record<string, string | undefined> = {},
+  os: string = platform(),
 ): ConfigDirs {
+  if (os === "win32") {
+    const appData = env.APPDATA ?? join(homedir(), "AppData", "Roaming");
+    return {
+      configDir: env.ARNESS_CONFIG_DIR ?? join(appData, "arness"),
+      stateDir: env.ARNESS_STATE_DIR ?? join(stateHomeDir(env, os), "arness"),
+    };
+  }
   const configHome = env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
-  const stateHome = env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+  const stateHome = stateHomeDir(env, os);
   return {
     configDir: env.ARNESS_CONFIG_DIR ?? join(configHome, "arness"),
     stateDir: env.ARNESS_STATE_DIR ?? join(stateHome, "arness"),

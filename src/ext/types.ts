@@ -3,7 +3,7 @@
  * major "1" — new methods, hooks and optional fields only, never renames.
  */
 
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import type { ExtCommandContext, ExtCommandOutcome } from "../core/commands.ts";
 import type {
@@ -105,7 +105,11 @@ export interface ExtManifest {
 }
 
 export function bundledExtensionsDir(cwd: string): string {
- return join(cwd, "extensions");
+  // Compiled binary: extensions live beside the executable (the installer
+  // copies them there); dev runs keep the repo-local ./extensions/.
+  if (import.meta.url.includes("$bunfs"))
+    return join(dirname(process.execPath), "extensions");
+  return join(cwd, "extensions");
 }
 
 export function userExtensionsDir(configDir: string): string {

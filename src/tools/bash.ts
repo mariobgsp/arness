@@ -11,6 +11,13 @@ import { resolve } from "node:path";
 
 import { type Tool, type ToolContext, type ToolOutcome } from "./registry.ts";
 
+/** System shell: bash where it exists, cmd where it must. The tool keeps its
+ *  `bash` name everywhere (registry, prompt, tests) so scripts stay portable. */
+const IS_WIN = process.platform === "win32";
+const SHELL = IS_WIN ? (process.env.ComSpec ?? "cmd.exe") : "bash";
+const shellArgs = (command: string): string[] =>
+  IS_WIN ? ["/d", "/s", "/c", command] : ["-lc", command];
+
 export interface BashOptions {
   defaultTimeoutMs?: number;
   maxOutputBytes?: number;
@@ -22,8 +29,9 @@ export function bashTool(options: BashOptions = {}): Tool {
 
   return {
     name: "bash",
-    description:
-      "Run a shell command with bash -lc. Returns combined stdout and stderr.",
+    description: IS_WIN
+      ? "Run a shell command with cmd. Returns combined stdout and stderr."
+      : "Run a shell command with bash -lc. Returns combined stdout and stderr.",
     source: "core",
     parameters: {
       type: "object",
@@ -88,10 +96,12 @@ async function runBash(
   // `detached` makes the child a process-group leader. A backgrounded grandchild
   // inherits the stdout/stderr pipes, so `close` never fires while it lives, and
   // killing only the direct pid leaves it running. Signals go to the group.
-  const child = spawn("bash", ["-lc", command], {
+  // (No-op on Windows, which has no process groups: abort/timeout kill the
+  // direct child only, matching what cmd can express.)
+  const child = spawn(SHELL, shellArgs(command), {
     cwd,
     env: process.env,
-    detached: true,
+    detached: !IS_WIN,
   });
   let out = "";
   let truncated = false;
@@ -115,13 +125,16 @@ async function runBash(
   child.stdout?.on("data", onChunk);
   child.stderr?.on("data", onChunk);
 
-  /** Negative pid = the whole process group (bash and everything it started). */
+  /** Negative pid = the whole process group (bash and everything it started).
+   *  Plain child kill on Windows, which has no process groups. */
   const killGroup = (signal: NodeJS.Signals): void => {
     if (child.pid === undefined) return;
-    try {
-      process.kill(-child.pid, signal);
-    } catch {
-      // group already gone
+    if (!IS_WIN) {
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        // group already gone
+      }
     }
     try {
       child.kill(signal);

@@ -69,7 +69,11 @@ import { ExtensionLoader } from "./ext/loader.ts";
 import type { ExtCommandTable } from "./core/commands.ts";
 import { bundledExtensionsDir, userExtensionsDir } from "./ext/types.ts";
 
-const VERSION = "0.0.0";
+const VERSION =
+  typeof process.env.ARNESS_VERSION === "string" &&
+  process.env.ARNESS_VERSION !== ""
+    ? process.env.ARNESS_VERSION
+    : "0.0.0-dev";
 
 /**
  * Deterministic by construction: no timestamp, no date, no session counter.

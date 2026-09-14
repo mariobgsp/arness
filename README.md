@@ -5,11 +5,22 @@ and a token optimizer. Ships as a single binary — no runtime needed.
 
 ## Install
 
+Linux / macOS:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mariobgsp/arness/master/install.sh | sh
 ```
 
 Installs to `~/.local/share/arness` and links `~/.local/bin/arness`.
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/mariobgsp/arness/master/install.ps1 | iex
+```
+
+Installs to `%LOCALAPPDATA%\arness` and adds a shim dir to your user PATH.
+
 Then, from anywhere:
 
 ```sh
@@ -18,9 +29,10 @@ arness -p "explain src/main.ts" # one turn, print, exit
 arness -p "..." --dry-run     # optimizer report, sends no request
 ```
 
-Grab a specific version: `ARNESS_VERSION=v0.1.0 ... | sh`.
+Grab a specific version: `ARNESS_VERSION=v0.1.0 ... | sh`
+(`$env:ARNESS_VERSION="v0.1.0"` on Windows).
 Direct download: [releases](https://github.com/mariobgsp/arness/releases)
-(`arness-linux-x64.tar.gz`, `arness-linux-arm64.tar.gz`).
+(`arness-{linux,darwin,windows}-{x64,arm64}.tar.gz|.zip`).
 
 Spec of record: `CONTEXT.md` (vocabulary, locked decisions) and
 `PLAN.md` (design, build sequence, risks).
@@ -57,7 +69,8 @@ parsed against the committed SSE captures in `test/fixtures/`.
 
 ## Notes
 
-- `bash` runs `bash -lc`: unrestricted code execution. This is a single-user
+- The `bash` tool runs `bash -lc` on Linux/macOS and `cmd /c` on Windows:
+  unrestricted code execution. This is a single-user
   local CLI, **not** a sandbox — there is no isolation layer, and none is
   promised. The `tool_call` extension hook (next wave) exists so an extension
   can veto a call before it runs.

@@ -14,22 +14,52 @@ jobs:
         include:
           - target: bun-linux-x64
             asset: arness-linux-x64
+            fmt: tar.gz
           - target: bun-linux-arm64
             asset: arness-linux-arm64
+            fmt: tar.gz
+          - target: bun-darwin-x64
+            asset: arness-darwin-x64
+            fmt: tar.gz
+          - target: bun-darwin-arm64
+            asset: arness-darwin-arm64
+            fmt: tar.gz
+          - target: bun-windows-x64
+            asset: arness-windows-x64
+            fmt: zip
+          - target: bun-windows-arm64
+            asset: arness-windows-arm64
+            fmt: zip
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - run: bun build --compile --target=${{ matrix.target }} ./src/main.ts --outfile dist/${{ matrix.asset }}
-      - run: |
+      - name: build binary
+        run: |
+          if [ "${{ matrix.fmt }}" = "zip" ]; then
+            bun build --compile --target=${{ matrix.target }} ./src/main.ts --outfile dist/${{ matrix.asset }}.exe
+          else
+            bun build --compile --target=${{ matrix.target }} ./src/main.ts --outfile dist/${{ matrix.asset }}
+          fi
+      - name: pack archive
+        run: |
           mkdir -p pkg
-          cp dist/${{ matrix.asset }} pkg/arness
+          if [ "${{ matrix.fmt }}" = "zip" ]; then
+            cp dist/${{ matrix.asset }}.exe pkg/arness.exe
+          else
+            cp dist/${{ matrix.asset }} pkg/arness
+          fi
           cp -r assets pkg/assets
-          tar -czf ${{ matrix.asset }}.tar.gz -C pkg arness assets
+          cp -r extensions pkg/extensions
+          if [ "${{ matrix.fmt }}" = "zip" ]; then
+            (cd pkg && zip -qr ../${{ matrix.asset }}.zip arness.exe assets extensions)
+          else
+            tar -czf ${{ matrix.asset }}.tar.gz -C pkg arness assets extensions
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}.tar.gz
+          path: ${{ matrix.asset }}.*
 
   release:
     needs: build
@@ -41,4 +71,8 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: tars/*/*.tar.gz
+          generate_release_notes: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: tars/*/*.zip
           generate_release_notes: true

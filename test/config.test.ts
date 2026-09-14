@@ -107,3 +107,27 @@ test("model limits resolve per model, specific pattern beats the fallback", () =
     maxOutputTokens: 8_192,
   });
 });
+
+test("defaultDirs honors the platform: XDG on posix, AppData on win32", async () => {
+  const { defaultDirs } = await import("../src/core/config.ts");
+  const posix = defaultDirs(
+    { XDG_CONFIG_HOME: "/x/config", XDG_STATE_HOME: "/x/state" },
+    "linux",
+  );
+  assert.equal(posix.configDir, "/x/config/arness");
+  assert.equal(posix.stateDir, "/x/state/arness");
+  // join() renders with the HOST separator, so on posix the win32 roots only
+  // prove the right env var was picked, not the separator.
+  const win = defaultDirs(
+    {
+      APPDATA: "C:/Users/t/AppData/Roaming",
+      LOCALAPPDATA: "C:/Users/t/AppData/Local",
+    },
+    "win32",
+  );
+  assert.equal(win.configDir, "C:/Users/t/AppData/Roaming/arness");
+  assert.equal(win.stateDir, "C:/Users/t/AppData/Local/arness");
+  const noEnv = defaultDirs({}, "win32");
+  assert.match(noEnv.configDir, /AppData[/\\]Roaming[/\\]arness$/);
+  assert.match(noEnv.stateDir, /AppData[/\\]Local[/\\]arness$/);
+});
