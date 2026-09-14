@@ -29,17 +29,6 @@ Spec of record: `CONTEXT.md` (vocabulary, locked decisions) and
 
 Requirements (dev only): **node v26.8.1**, `bun` (for `node --run build`).
 
-## Run
-
-```sh
-node src/main.ts -p "list the files in this directory"   # one turn, print the answer
-./bin/arness -p "list the files in this directory"       # same, via the launcher
-node src/main.ts --dry-run -p "list the files"           # optimizer report, sends no request
-node src/main.ts --savings                               # totals from the optimizer ledger
-node src/main.ts --print-config                          # resolved config as JSON
-node src/main.ts --help
-```
-
 Config: `~/.config/arness/arness.json` (every key optional — see
 `src/core/config.ts` for the defaults). Environment overrides:
 `ARNESS_MODEL`, `ARNESS_BASE_URL`, `ARNESS_API_KEY`, `ARNESS_MAX_TOKENS`,
