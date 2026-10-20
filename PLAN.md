@@ -79,6 +79,7 @@ Fixtures committed at `test/fixtures/sse-text.txt` and `test/fixtures/sse-toolca
     state   ~/.local/state/arness/sessions/<cwd-slug>/<iso>_<id>.jsonl
             ~/.local/state/arness/optimizer.jsonl
     project <cwd>/.arness/{extensions,skills}/, AGENTS.md walked up to /
+            (only when projectAgents is on; off by default)
 
 ## Layout
 
@@ -200,7 +201,7 @@ Four rules, each a test:
 2. **Determinism** — canonical JSON (sorted keys, no whitespace) for keys; no `Map`/`Set`
    iteration order reaching output; no `Date.now()` in any stage. (Port routre's `CanonicalJSON`.)
 3. **Volatile content goes last, or nowhere** — system prompt order is
-   `[static prose][global AGENTS.md][project AGENTS.md][skills index][ponytail]` with **no
+   `[static prose][global AGENTS.md][project AGENTS.md, opt-in][skills index][ponytail]` with **no
    timestamp and no date**. A per-turn timestamp there invalidates the whole prefix every
    request — the most expensive mistake available here.
 4. **Breakpoints are start-relative** — index from the start of the array so a fork shares

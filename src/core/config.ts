@@ -5,9 +5,11 @@
  * silent fallback to defaults (a typo in a path is not "no config").
  */
 
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
+
+import { readApiKey } from "./auth.ts";
 
 export interface ModelLimits {
   contextWindow: number;
@@ -49,11 +51,26 @@ export interface ArnessConfig {
   optimizer: OptimizerConfig;
   notices: NoticesConfig;
   theme: ThemeConfig;
+  /** Core approval rules. An empty list means every tool call asks. */
+  approvals: ApprovalsConfig;
   /** model-id pattern (substring, `*` wildcard) -> limits. First match wins. */
   modelLimits: Record<string, ModelLimits>;
   configDir: string;
   stateDir: string;
   cwd: string;
+  /** Inject the nearest project AGENTS.md, walking up from cwd. Off by
+   *  default: one instructions file in the config dir is the rule, and a repo
+   *  that wants its own says so here instead of every repo quietly adding a
+   *  second copy of the same rules to the prefix. */
+  projectAgents: boolean;
+}
+
+/** Approval rules live in config as raw data and are parsed by
+ *  `core/approvals.ts`. Kept untyped here on purpose: a rule with a bad verdict
+ *  must be DROPPED at parse time, and a type would make that a compile error
+ *  in a config file the user hand-writes. */
+export interface ApprovalsConfig {
+  rules?: unknown;
 }
 
 /** Theme variant selection. `auto` follows omarchy when a staged theme exists
@@ -158,7 +175,10 @@ export interface LspConfig {
 
 export class ConfigError extends Error {}
 
-const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
+const DEFAULTS: Omit<
+  ArnessConfig,
+  "configDir" | "stateDir" | "cwd" | "projectAgents"
+> = {
   search: {
     provider: "disabled",
     apiKeyEnv: "ARNESS_BRAVE_KEY",
@@ -189,7 +209,10 @@ const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
   todo: { guard: false },
   mcp: { servers: {} },
   lsp: { servers: {}, defaultIdleMs: null },
-  model: "deepseek/deepseek-v4-flash",
+  // Bare id, like `/connect` stores it: the default endpoint is a router that
+  // splits on `/` and reads the left half as a provider name, so a prefixed id
+  // ("deepseek/deepseek-v4-flash") is a 400 there, not a model.
+  model: "deepseek-v4-flash",
   provider: "openai",
   baseUrl: "http://127.0.0.1:20128/v1",
   apiKey: "placeholder",
@@ -203,6 +226,9 @@ const DEFAULTS: Omit<ArnessConfig, "configDir" | "stateDir" | "cwd"> = {
   },
   notices: { cacheMiss: true },
   theme: { mode: "auto" },
+  // No rules: every tool call asks. The safe default, and the reason the
+  // approval table lives in core rather than in an optional extension.
+  approvals: { rules: [] },
   modelLimits: {
     "*claude*": { contextWindow: 1_000_000, maxOutputTokens: 64_000 },
     "*deepseek*": { contextWindow: 1_048_576, maxOutputTokens: 384_000 },
@@ -273,6 +299,7 @@ function mergeFile(
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
+    approvals: { ...base.approvals },
     todo: { ...base.todo },
     modelLimits: { ...base.modelLimits },
     mcp: { servers: { ...base.mcp.servers } },
@@ -292,6 +319,14 @@ function mergeFile(
   str("provider");
   str("baseUrl");
   str("apiKey");
+  if (raw.approvals !== undefined) {
+    if (!isRecord(raw.approvals))
+      throw new ConfigError(`bad config ${path}: "approvals" must be an object`);
+    // `rules` stays `unknown` on purpose: a bad verdict is dropped by the
+    // approval parser, not turned into a config error, so one wrong rule cannot
+    // stop the harness from starting.
+    out.approvals = { rules: raw.approvals.rules };
+  }
   if (raw.maxTokens !== undefined && raw.maxTokens !== null) {
     if (typeof raw.maxTokens !== "number")
       throw new ConfigError(`bad config ${path}: "maxTokens" must be a number`);
@@ -662,6 +697,7 @@ function applyEnv(
     optimizer: { ...base.optimizer },
     notices: { ...base.notices },
     theme: { ...base.theme },
+    approvals: { ...base.approvals },
     todo: { ...base.todo },
   };
   if (env.ARNESS_SEARCH_PROVIDER)
@@ -682,6 +718,8 @@ function applyEnv(
   if (env.ARNESS_TAIL_BREAKPOINT)
     out.optimizer.tailBreakpoint = env.ARNESS_TAIL_BREAKPOINT === "1";
   if (env.ARNESS_SKILLS_DIR) out.skills.skillsDir = env.ARNESS_SKILLS_DIR;
+  if (env.ARNESS_PROJECT_AGENTS)
+    out.projectAgents = env.ARNESS_PROJECT_AGENTS === "1";
   if (env.ARNESS_SKILLS_MAX_ENTRIES) {
     const n = Number(env.ARNESS_SKILLS_MAX_ENTRIES);
     if (!Number.isFinite(n))
@@ -722,6 +760,37 @@ function applyEnv(
   return out;
 }
 
+/**
+ * Merge a patch into arness.json, creating it when absent. The one writer of
+ * that file: `/connect` uses it to record provider, baseUrl and model, and
+ * nothing else edits the file behind loadConfig's back. A patch of an unknown
+ * key is rejected rather than silently stored.
+ */
+export async function saveConfigPatch(
+  configDir: string,
+  patch: Partial<Pick<ArnessConfig, "model" | "provider" | "baseUrl">>,
+): Promise<string> {
+  const path = configPath(configDir);
+  let current: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (isRecord(parsed)) current = parsed;
+  } catch {
+    // no file yet, or unreadable: start from empty and let the write replace it
+  }
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue;
+    if (k !== "model" && k !== "provider" && k !== "baseUrl")
+      throw new ConfigError(`saveConfigPatch: refusing to write key "${k}"`);
+    current[k] = v;
+  }
+  await mkdir(configDir, { recursive: true });
+  const tmp = `${path}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(current, null, 2)}\n`);
+  await rename(tmp, path);
+  return path;
+}
+
 export interface LoadConfigOptions {
   env?: Record<string, string | undefined>;
   cwd?: string;
@@ -744,6 +813,7 @@ export async function loadConfig(
     modelLimits: { ...DEFAULTS.modelLimits },
     ...dirs,
     cwd,
+    projectAgents: false,
   };
   const path = configPath(dirs.configDir);
   let text: string | null = null;
@@ -767,7 +837,13 @@ export async function loadConfig(
     }
     cfg = mergeFile(cfg, raw, path);
   }
-  return applyEnv(cfg, env);
+  const out = applyEnv(cfg, env);
+  // The stored key is the LAST word, not the first: a provider key set in the
+  // config file or exported for this run always wins over what /connect wrote,
+  // so switching providers for one shell does not need a config edit.
+  if (!out.apiKey || out.apiKey === "placeholder")
+    out.apiKey = await readApiKey(dirs.configDir, out.provider);
+  return out;
 }
 
 /** First matching pattern wins; patterns are checked longest-first so a specific

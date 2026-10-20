@@ -354,13 +354,13 @@ export function startTodoCapability(
     {
       name: "todo_list",
       description:
-        "List the task list with statuses, blockers, and the next actionable item.",
+        "List tasks with status, blockers, and the next actionable one.",
       source: "capability",
       parameters: schema(
         {
           includeDeleted: {
             type: "boolean",
-            description: "also show deleted (tombstoned) items",
+            description: "also show deleted items",
           },
         },
         [],
@@ -375,7 +375,7 @@ export function startTodoCapability(
     {
       name: "todo_add",
       description:
-        "Add a task. Use for any request with three or more steps: one task per verifiable step.",
+        "Add a task. For work of three or more steps: one task per verifiable step.",
       source: "capability",
       parameters: schema(
         {
@@ -384,7 +384,7 @@ export function startTodoCapability(
           owner: { type: "string", description: "agent or person assigned" },
           activeForm: {
             type: "string",
-            description: "present-continuous label shown while in progress",
+            description: "present-continuous label",
           },
           blockedBy: {
             type: "array",
@@ -393,7 +393,7 @@ export function startTodoCapability(
           },
           metadata: {
             type: "object",
-            description: "free-form bag of caller-defined fields",
+            description: "free-form caller fields",
           },
         },
         ["subject"],
@@ -403,7 +403,7 @@ export function startTodoCapability(
     {
       name: "todo_update",
       description:
-        "Update a task: status (pending|in_progress|completed|deleted), subject, owner, or blockers. Enforces one task in progress and refuses to start or complete a blocked task.",
+        "Update a task's status, subject, owner, or blockers. One task in progress at a time; a blocked task cannot start or complete.",
       source: "capability",
       parameters: schema(
         {
@@ -420,7 +420,7 @@ export function startTodoCapability(
           removeBlockedBy: { type: "array", items: { type: "number" } },
           metadata: {
             type: "object",
-            description: "merge into the task's metadata bag",
+            description: "merge into task metadata",
           },
         },
         ["id"],
@@ -430,7 +430,7 @@ export function startTodoCapability(
     {
       name: "todo_delete",
       description:
-        "Tombstone a task. It stays in the log, hidden from the list.",
+        "Tombstone a task. Kept in the log, hidden from the list.",
       source: "capability",
       parameters: schema({ id: { type: "number", description: "task id" } }, [
         "id",
@@ -439,7 +439,7 @@ export function startTodoCapability(
     },
     {
       name: "todo_get",
-      description: "Show one task by id, including its metadata bag.",
+      description: "Show one task by id with its metadata.",
       source: "capability",
       parameters: schema({ id: { type: "number", description: "task id" } }, [
         "id",

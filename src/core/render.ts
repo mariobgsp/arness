@@ -6,6 +6,12 @@
 
 export interface Coalescer {
   push(chunk: string): void;
+  /**
+   * Overwrite whatever is pending instead of appending to it, keeping the same
+   * throttle. For a region that is rewritten wholesale — a status bar — where
+   * `push` would concatenate successive renders into one ever-growing string.
+   */
+  replace(text: string): void;
   flush(): void;
   /** Flush and stop scheduling. */
   stop(): void;
@@ -47,15 +53,25 @@ export function createCoalescer(
     write(text);
   };
 
+  // The throttle lives in one place: `push` and `replace` differ only in
+  // whether the pending buffer grows or is overwritten.
+  const schedule = (): void => {
+    const elapsed = now() - lastFlush;
+    if (elapsed >= interval) {
+      flush();
+      return;
+    }
+    if (timer === null) timer = setTimer(flush, interval - elapsed);
+  };
+
   return {
     push(chunk: string): void {
       buffer += chunk;
-      const elapsed = now() - lastFlush;
-      if (elapsed >= interval) {
-        flush();
-        return;
-      }
-      if (timer === null) timer = setTimer(flush, interval - elapsed);
+      schedule();
+    },
+    replace(text: string): void {
+      buffer = text;
+      schedule();
     },
     flush,
     stop(): void {

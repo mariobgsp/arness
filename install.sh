@@ -11,18 +11,24 @@ INSTALL_DIR="${ARNESS_INSTALL_DIR:-$HOME/.local/share/arness}"
 
 os() {
   case "$(uname -s)" in
-    Linux) echo "linux" ;;
-    Darwin) echo "darwin" ;;
-    MINGW* | MSYS* | CYGWIN*) echo "windows" ;;
-    *) echo "unsupported OS: $(uname -s)" >&2; exit 1 ;;
+  Linux) echo "linux" ;;
+  Darwin) echo "darwin" ;;
+  MINGW* | MSYS* | CYGWIN*) echo "windows" ;;
+  *)
+    echo "unsupported OS: $(uname -s)" >&2
+    exit 1
+    ;;
   esac
 }
 
 arch() {
   case "$(uname -m)" in
-    x86_64 | amd64) echo "x64" ;;
-    aarch64 | arm64) echo "arm64" ;;
-    *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+  x86_64 | amd64) echo "x64" ;;
+  aarch64 | arm64) echo "arm64" ;;
+  *)
+    echo "unsupported architecture: $(uname -m)" >&2
+    exit 1
+    ;;
   esac
 }
 

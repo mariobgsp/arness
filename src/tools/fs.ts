@@ -100,19 +100,19 @@ export function readTool(): Tool {
   return {
     name: "read",
     description:
-      "Read a text file, with line numbers. Use offset/limit for large files.",
+      "Read a text file as numbered lines; offset/limit read a range.",
     source: "core",
     parameters: {
       type: "object",
       properties: {
         path: {
           type: "string",
-          description: "file path, relative to the working directory",
+          description: "file path, relative to cwd",
         },
-        offset: { type: "number", description: "1-based first line to read" },
+        offset: { type: "number", description: "1-based first line" },
         limit: {
           type: "number",
-          description: "maximum number of lines to read",
+          description: "max lines to read",
         },
       },
       required: ["path"],
@@ -172,14 +172,14 @@ export function writeTool(): Tool {
   return {
     name: "write",
     description:
-      "Write a file, creating parent directories. Overwrites the whole file.",
+      "Write a whole file, creating parents; existing content is replaced.",
     source: "core",
     parameters: {
       type: "object",
       properties: {
         path: {
           type: "string",
-          description: "file path, relative to the working directory",
+          description: "file path, relative to cwd",
         },
         content: { type: "string", description: "full file content" },
       },
@@ -208,21 +208,21 @@ export function editTool(): Tool {
   return {
     name: "edit",
     description:
-      "Replace an exact string in a file. Fails when the string is missing or not unique.",
+      "Replace an exact string in a file; fails unless it is present and unique.",
     source: "core",
     parameters: {
       type: "object",
       properties: {
         path: {
           type: "string",
-          description: "file path, relative to the working directory",
+          description: "file path, relative to cwd",
         },
         old: { type: "string", description: "exact text to replace" },
         new: { type: "string", description: "replacement text" },
         replaceAll: {
           type: "boolean",
           description:
-            "replace every occurrence (default: first only, and it must be unique)",
+            "replace every occurrence (default: first only, must be unique)",
         },
       },
       required: ["path", "old", "new"],

@@ -14,9 +14,12 @@
     "test": "node --test test/*.test.ts test/ext/*.test.ts",
     "check": "node scripts/check-names.mjs",
     "smoke": "node scripts/smoke.mjs",
-    "verify": "node --run check && node --run typecheck && node --run test",
+    "sweep": "node scripts/sweep.mjs",
+    "desktop:smoke": "node scripts/desktop-smoke.mjs",
+    "verify": "node --run check && node --run typecheck && node --run test && node --run sweep",
     "build": "bun build --compile ./src/main.ts --outfile dist/arness-linux-x64",
-    "package": "sh scripts/package.sh"
+    "package": "sh scripts/package.sh",
+    "prompt-size": "node scripts/prompt-size.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.20.2",

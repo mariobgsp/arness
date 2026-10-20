@@ -386,7 +386,15 @@ test("(e) one estimator: the estimate comes from core/tokens.ts and nowhere else
   assert.deepEqual(offenders, [], "a second chars/4 estimator appeared");
   const tokens = await readFile(join(srcRoot, "core", "tokens.ts"), "utf8");
   assert.match(tokens, /CHARS_PER_TOKEN = 4/);
-  assert.match(tokens, /\.length \/ CHARS_PER_TOKEN/);
+  // The single division by CHARS_PER_TOKEN lives in `estimateChars`; both the
+  // string and byte-count entry points route through it, so there is still
+  // exactly one place a length becomes a token estimate.
+  assert.match(tokens, /Math\.ceil\(chars \/ CHARS_PER_TOKEN\)/);
+  assert.match(
+    tokens,
+    /estimateTokens[\s\S]{0,80}estimateChars/,
+    "estimateTokens must delegate, not re-derive",
+  );
   const seam = await readFile(join(srcRoot, "optimizer", "index.ts"), "utf8");
   assert.match(
     seam,

@@ -36,6 +36,12 @@ export interface LedgerRow {
     bytesAfter: number;
     changed: number;
     failOpen: number;
+    /** Filter hit counts and the ordered set that fired. Absent on rows written
+     *  before this field existed; readers must tolerate absence. */
+    filterHits?: Record<string, number>;
+    filters?: string[];
+    /** Bytes removed, in tokens. The only figure comparable to a cost line. */
+    savedTokens?: number;
   };
   stablePrefixHash: string;
   /** sha256 of the system content: the head that must stay stable per branch. */
@@ -52,6 +58,10 @@ export interface LedgerRow {
   ttftMs: number | null;
   tokPerSec: number | null;
   aborted: boolean;
+  /** Why the prefix changed, when it did. Absent on old rows; readers use `?? ""`. */
+  cacheReason?: string;
+  /** The figure this call belongs to, when one is in play. */
+  figure?: string | null;
 }
 
 export function ledgerPath(stateDir: string): string {
@@ -96,6 +106,11 @@ export interface LedgerRowArgs {
   cacheMiss?: boolean;
   aborted?: boolean;
   ts?: string;
+  /** Why the prefix changed, when it did. Distinct from a boolean: a figure
+   *  switch is expected, a head change is our fault. */
+  cacheReason?: string;
+  /** Set when the ledger row is a turn roll-up rather than one provider call. */
+  figure?: string | null;
 }
 
 export function ledgerRow(args: LedgerRowArgs): LedgerRow {
@@ -115,7 +130,19 @@ export function ledgerRow(args: LedgerRowArgs): LedgerRow {
     messages: report.messages,
     cacheBreakpoints: report.cacheBreakpoints,
     stages: report.stages,
-    rtk: report.rtk,
+    rtk: {
+      bytesBefore: report.rtk?.bytesBefore ?? 0,
+      bytesAfter: report.rtk?.bytesAfter ?? 0,
+      changed: report.rtk?.changed ?? 0,
+      failOpen: report.rtk?.failOpen ?? 0,
+      ...(report.rtk?.filterHits !== undefined
+        ? { filterHits: report.rtk.filterHits }
+        : {}),
+      ...(report.rtk?.filters !== undefined ? { filters: report.rtk.filters } : {}),
+      ...(report.rtk?.savedTokens !== undefined
+        ? { savedTokens: report.rtk.savedTokens }
+        : {}),
+    },
     stablePrefixHash: report.stablePrefixHash,
     systemHash: report.systemHash,
     prevCachedRead: args.prevCachedRead ?? null,
@@ -129,6 +156,44 @@ export function ledgerRow(args: LedgerRowArgs): LedgerRow {
     ttftMs: usage.ttftMs,
     tokPerSec: usage.tokPerSec,
     aborted: args.aborted ?? false,
+    cacheReason: args.cacheReason ?? "",
+    figure: args.figure ?? null,
+  };
+}
+
+/** The `usage` event is the index's only source, so it must carry everything the
+ *  graph draws. The row used to be priced *after* the event landed, which meant
+ *  the event could not carry the cache diagnosis; the loop now prices first and
+ *  writes one self-describing event.
+ */
+export function usageEventData(
+  row: LedgerRow,
+  scope: "step" | "turn",
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    ...extra,
+    scope,
+    model: row.model,
+    estInput: row.estInput,
+    input: row.input,
+    output: row.output,
+    reasoning: row.reasoning,
+    cachedRead: row.cachedRead,
+    cacheWrite: row.cacheWrite,
+    missedTokens: row.missedTokens,
+    rereadTokens: row.rereadTokens,
+    cacheMiss: row.cacheMiss,
+    cacheReason: row.cacheReason,
+    systemHash: row.systemHash,
+    stablePrefixHash: row.stablePrefixHash,
+    bodyHash: row.bodyHash,
+    cacheBreakpoints: row.cacheBreakpoints,
+    rtk: row.rtk,
+    stages: row.stages,
+    ttftMs: row.ttftMs,
+    tokPerSec: row.tokPerSec,
+    aborted: row.aborted,
   };
 }
 
@@ -206,7 +271,7 @@ export interface SummarizeOptions {
 
 /** Why a turn's cache looked wrong, and how many tokens it cost. */
 export interface CacheNotice {
-  kind: "head_changed" | "evicted";
+  kind: "head_changed" | "figure_switch" | "evicted";
   /** Everything not served from cache this turn: `input - cachedRead`. */
   missedTokens: number;
   /** The part of that which had been cached last turn: the actual regression. */
@@ -237,6 +302,18 @@ export function detectCacheMiss(
   const rereadTokens = Math.max(0, prev.cachedRead - row.cachedRead);
   const hitTokens = row.cachedRead;
   const pct = Math.round((row.cachedRead / row.input) * 100);
+
+  // A figure switch changes the system head BY DESIGN: each figure's durable
+  // rules are its own prompt, so each has its own prefix and warms on its own.
+  // Reporting that as a cache break would train you to ignore the real one.
+  if (row.cacheReason === "figure_switch")
+    return {
+      kind: "figure_switch",
+      missedTokens,
+      rereadTokens,
+      hitTokens,
+      message: `figure switch: a different figure means a different prompt prefix, so its cache starts cold — ${formatCount(missedTokens)} tokens uncached of ${formatCount(row.input)} (${pct}% hit). Expected, not a regression.`,
+    };
 
   if (prev.systemHash !== "" && row.systemHash !== prev.systemHash)
     return {

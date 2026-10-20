@@ -61,6 +61,11 @@ export interface MemoryEntry {
   title: string;
   text: string;
   provenance: MemoryProvenance | null;
+  /** How many times this entry has been injected into a prompt. Absent on
+   *  entries written before usage was tracked; readers use `?? 0`. */
+  injections?: number;
+  /** The turn number that last selected it, or null if never. */
+  lastTurn?: number | null;
 }
 
 const STORE_FILE: Record<MemoryTarget, string> = {
@@ -70,6 +75,14 @@ const STORE_FILE: Record<MemoryTarget, string> = {
 
 const PROVENANCE_RE =
   /^<!--\s*arness:\s*session=(\S*)\s+branch=(\S*)\s+event=(\S*)\s+tool=(\S*)\s*-->$/;
+
+/** Usage rides the same HTML-comment channel as provenance, so a store written
+ *  before this existed still parses (the comment is simply absent) and a store
+ *  someone hand-edits stays readable. `CONTEXT.md` claimed entries tracked
+ *  injection count and last-selected turn; until now nothing recorded them, so
+ *  an entry nobody ever selected was indistinguishable from a bad one. */
+const USAGE_RE =
+  /^<!--\s*arness:\s*injected=(\d+)\s+last-turn=(-|\d+)\s*-->$/;
 
 function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
@@ -91,9 +104,13 @@ export function parseStore(text: string, target: MemoryTarget): MemoryEntry[] {
 
   const flush = (): void => {
     const raw = body.join("\n").trim();
+    // Trailing comment lines, in any order: provenance and usage are both
+    // stripped from the text and both restored on render.
+    const provLine = body.findLast((l) => PROVENANCE_RE.test(l.trim()));
+    const usageLine = body.findLast((l) => USAGE_RE.test(l.trim()));
     const provenance: MemoryProvenance | null = (() => {
-      const last = body.findLast((l) => l.trim() !== "");
-      const m = last === undefined ? null : PROVENANCE_RE.exec(last.trim());
+      if (provLine === undefined) return null;
+      const m = PROVENANCE_RE.exec(provLine.trim());
       return m
         ? {
             session: m[1] ?? "",
@@ -103,12 +120,21 @@ export function parseStore(text: string, target: MemoryTarget): MemoryEntry[] {
           }
         : null;
     })();
+    const usage: { injections?: number; lastTurn?: number | null } = (() => {
+      if (usageLine === undefined) return {};
+      const m = USAGE_RE.exec(usageLine.trim());
+      if (!m) return {};
+      const n = Number(m[1]);
+      return {
+        injections: Number.isFinite(n) ? n : 0,
+        lastTurn: m[2] === "-" ? null : Number(m[2]),
+      };
+    })();
+    const commentLines =
+      (provLine !== undefined ? 1 : 0) + (usageLine !== undefined ? 1 : 0);
     const cleaned = (
-      provenance
-        ? body.slice(
-            0,
-            body.findLastIndex((l) => l.trim() !== ""),
-          )
+      commentLines > 0
+        ? body.slice(0, body.length - commentLines)
         : body
     )
       .join("\n")
@@ -119,6 +145,7 @@ export function parseStore(text: string, target: MemoryTarget): MemoryEntry[] {
         title: title ?? "",
         text: cleaned,
         provenance,
+        ...usage,
       });
     }
     body = [];
@@ -145,7 +172,13 @@ export function renderStore(entries: readonly MemoryEntry[]): string {
     const prov = e.provenance
       ? `\n<!-- arness: session=${e.provenance.session} branch=${e.provenance.branch} event=${e.provenance.event ?? "-"} tool=${e.provenance.tool} -->`
       : "";
-    blocks.push(`${head}${e.text}`.trim() + prov);
+    // Only written once an entry has actually been used, so a fresh store looks
+    // exactly like it did before this field existed.
+    const usage =
+      e.injections === undefined
+        ? ""
+        : `\n<!-- arness: injected=${e.injections} last-turn=${e.lastTurn === undefined || e.lastTurn === null ? "-" : e.lastTurn} -->`;
+    blocks.push(`${head}${e.text}`.trim() + prov + usage);
   }
   return blocks.join("\n\n");
 }
@@ -252,24 +285,40 @@ export function renderEntries(
   return lines.join("\n");
 }
 
+/** Which entries fit the inject budget, in the order they are rendered. Shared
+ *  by the renderer and by injection accounting so the two can never disagree
+ *  about what "selected" means: if the renderer drops a fact, the count does
+ *  not claim it was injected. */
+export function budgetedEntries(
+  entries: readonly MemoryEntry[],
+): MemoryEntry[] {
+  const out: MemoryEntry[] = [];
+  if (entries.length === 0) return out;
+  let tokens = estimateTokens(`## Memory (${entries.length} facts)`);
+  for (const e of entries) {
+    const line = `- [${e.target}] ${e.title === "" ? "" : `${e.title}: `}${oneLine(e.text)}`;
+    const cost = estimateTokens(line);
+    if (tokens + cost > MEMORY_MAX_TOKENS) break;
+    tokens += cost;
+    out.push(e);
+  }
+  return out;
+}
+
 /** The frozen inject block. Deterministic order (memory, then user, file
  *  order), one line per fact, clamped to the token budget with a visible
  *  marker rather than a silent cut. */
 export function renderMemoryBlock(entries: readonly MemoryEntry[]): string {
   if (entries.length === 0) return "";
   const header = `## Memory (${entries.length} facts)`;
+  const shown = budgetedEntries(entries);
   const lines = [header];
-  let tokens = estimateTokens(header);
-  let shown = 0;
-  for (const e of entries) {
-    const line = `- [${e.target}] ${e.title === "" ? "" : `${e.title}: `}${oneLine(e.text)}`;
-    const cost = estimateTokens(line);
-    if (tokens + cost > MEMORY_MAX_TOKENS) break;
-    lines.push(line);
-    tokens += cost;
-    shown += 1;
+  for (const e of shown) {
+    lines.push(
+      `- [${e.target}] ${e.title === "" ? "" : `${e.title}: `}${oneLine(e.text)}`,
+    );
   }
-  const rest = entries.length - shown;
+  const rest = entries.length - shown.length;
   if (rest > 0)
     lines.push(`- (... ${rest} more, over the memory token budget)`);
   return lines.join("\n");
@@ -291,6 +340,24 @@ export interface MemoryManager {
   /** Clear the per-turn refusal counter. Called once per turn by the host, so
    *  the failure cap bounds one turn without wedging the session forever. */
   newTurn(): void;
+  /** The entries the frozen block actually selected — the ones that fit the
+   *  token budget. Not everything stored: what did not fit never reaches the
+   *  model, so counting it as injected would be a lie. */
+  selected(): readonly MemoryEntry[];
+  /** Which entries the frozen block actually selected, and the turn that did
+   *  it. The feedback signal: an entry never selected is either noise or a
+   *  recall bug, and until now the two looked identical. */
+  usage(): readonly MemoryUsage[];
+  /** Record one turn's selections on disk. Best-effort by design — usage is
+   *  observability and must never fail a turn or a memory write. */
+  noteInjection(turn: number, selected: readonly MemoryEntry[]): Promise<void>;
+}
+
+export interface MemoryUsage {
+  target: MemoryTarget;
+  title: string;
+  injections: number;
+  lastTurn: number | null;
 }
 
 function schema(
@@ -313,8 +380,7 @@ function schema(
 const TARGET_PROP = {
   type: "string",
   enum: [...MEMORY_TARGETS],
-  description:
-    "memory = environment/conventions/lessons, user = who the user is",
+  description: "memory: environment/conventions/lessons; user: who the user is",
 };
 
 export async function startMemoryCapability(
@@ -474,15 +540,28 @@ export async function startMemoryCapability(
       lines.push(
         `${target}: ${state[target].length} fact${state[target].length === 1 ? "" : "s"} · ${chars}/${cap} chars · ~${estimateTokens(renderStore(state[target]))} tokens`,
       );
-      for (const e of state[target])
+      for (const e of state[target]) {
+        // The usage marker is the point of this line: an entry that has never
+        // been selected is either noise or a recall bug, and until now the two
+        // were indistinguishable.
+        const used =
+          e.injections === undefined
+            ? ""
+            : ` (injected ${e.injections}×${e.lastTurn === null || e.lastTurn === undefined ? "" : `, last turn ${e.lastTurn}`})`;
         lines.push(
-          `  [${e.title === "" ? "(untitled)" : e.title}] ${oneLine(e.text)}`,
+          `  [${e.title === "" ? "(untitled)" : e.title}]${used} ${oneLine(e.text)}`,
         );
+      }
     }
     const block = renderMemoryBlock(injected());
+    const selected = selectedEntries();
     lines.push(
       `injected block: ~${estimateTokens(block)}/${MEMORY_MAX_TOKENS} tokens, frozen at session start`,
     );
+    if (selected.length < injected().length)
+      lines.push(
+        `  ${injected().length - selected.length} stored fact(s) did not fit the budget and were never injected`,
+      );
     return lines.join("\n");
   }
 
@@ -493,17 +572,70 @@ export async function startMemoryCapability(
     return [...state.memory, ...state.user];
   }
 
+  /**
+   * What the frozen block actually SELECTED, which is not everything stored:
+   * `renderMemoryBlock` drops what does not fit the token budget and says so.
+   * Counting the block, not the store, is the whole point — a fact that never
+   * fits is a fact that never reaches the model.
+   */
+  function selectedEntries(): MemoryEntry[] {
+    const budgeted = budgetedEntries([...state.memory, ...state.user]);
+    return budgeted.map((e) => ({ ...e }));
+  }
+
+  let turnCounter = 0;
+  let usageQueue: Promise<unknown> = Promise.resolve();
+  let usageDirty = false;
+
+  function noteInjection(
+    turn: number,
+    selected: readonly MemoryEntry[],
+  ): Promise<void> {
+    if (selected.length === 0) return Promise.resolve();
+    // Apply in memory immediately so a /memory read in the same turn is honest;
+    // the disk write is queued so a slow store never blocks the loop.
+    for (const entry of selected) {
+      const live = state[entry.target].find(
+        (e) => e.title === entry.title && e.text === entry.text,
+      );
+      if (!live) continue;
+      live.injections = (live.injections ?? 0) + 1;
+      live.lastTurn = turn;
+    }
+    usageDirty = true;
+    const write = async (): Promise<void> => {
+      if (!usageDirty) return;
+      usageDirty = false;
+      // Through `persist`, so the external-edit drift guard still applies: a
+      // usage bump must never be the thing that overwrites a hand edit.
+      for (const target of MEMORY_TARGETS) await persist(target);
+    };
+    usageQueue = usageQueue.then(write, write);
+    return usageQueue.then(() => undefined);
+  }
+
+  function usage(): MemoryUsage[] {
+    return MEMORY_TARGETS.flatMap((target) =>
+      state[target].map((e) => ({
+        target,
+        title: e.title,
+        injections: e.injections ?? 0,
+        lastTurn: e.lastTurn ?? null,
+      })),
+    );
+  }
+
   const tools: Tool[] = [
     {
       name: "memory_add",
-      description: `Store one durable fact about the ${MEMORY_TARGETS.join(" or ")}. Recall is not conversation: no task state, no summaries. An over-cap add is refused — then merge and resend once.`,
+      description: `Store one durable fact about the ${MEMORY_TARGETS.join(" or ")}. Recall is not conversation: no task state, no summaries. An over-cap add is refused — merge and resend once.`,
       source: "capability",
       parameters: schema(
         {
           target: TARGET_PROP,
           title: {
             type: "string",
-            description: "short label, unique within the target",
+            description: "short label, unique in target",
           },
           text: {
             type: "string",
@@ -527,7 +659,7 @@ export async function startMemoryCapability(
     {
       name: "memory_replace",
       description:
-        "Replace the text of an existing fact, found by title. Provenance moves to this call.",
+        "Replace an existing fact's text, found by title; provenance moves here.",
       source: "capability",
       parameters: schema(
         {
@@ -581,7 +713,7 @@ export async function startMemoryCapability(
     {
       name: "memory_list",
       description:
-        "List stored facts and how much of each budget is used. Changes nothing, so it never counts against the failure cap.",
+        "List stored facts and budget used per store. Read-only, so it never counts against the failure cap.",
       source: "capability",
       parameters: schema({ target: TARGET_PROP }, []) as never,
       run: async (args) => {
@@ -620,7 +752,11 @@ export async function startMemoryCapability(
     report,
     newTurn(): void {
       failures = 0;
+      turnCounter += 1;
     },
+    selected: selectedEntries,
+    usage,
+    noteInjection,
   };
 }
 

@@ -11,13 +11,17 @@
  * per turn would flip the cached prefix on every memory write. See
  * `capabilities/memory.ts`.
  *
- * The prompts surface stays empty but tolerant: `loadPrompts` reads an
- * arness-owned prompts directory and returns {.md name -> body}, yielding an
- * empty map when the directory is missing or holds nothing loadable.
+ * The prompts surface is arness-owned and tolerant: `loadPrompts` reads
+ * `assets/prompts/` and returns {.md name -> body}, yielding an empty map when
+ * the directory is missing or holds nothing loadable. `readPrompt` is the
+ * synchronous twin for the one caller that must have the text at module scope
+ * (`capabilities/review.ts`). Both read once; neither is re-read per turn.
  */
 
+import { readFileSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export interface SystemPromptParts {
   prose: string;
@@ -65,6 +69,46 @@ export async function findProjectAgents(cwd: string): Promise<string> {
     if (parent === dir) return "";
     dir = parent;
   }
+}
+
+/**
+ * Where `assets/prompts/` lives, resolved the same way `skillsSeedDir` resolves
+ * `assets/skills/`: next to the executable under `bun build --compile`, source
+ * relative in development. One rule for both asset roots, so the installer
+ * keeps shipping a single `assets/` tree next to the binary.
+ */
+export function promptsDir(): string {
+  if (import.meta.url.includes("$bunfs"))
+    return join(dirname(process.execPath), "assets", "prompts");
+  return join(
+    dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "..",
+    "assets",
+    "prompts",
+  );
+}
+
+const promptCache = new Map<string, string>();
+
+/**
+ * One prompt file, synchronously, memoized per process. Tolerant by
+ * construction — a missing or unreadable prompt yields "", never a throw —
+ * because a prompt file missing must not take the harness down. The tests
+ * assert these files exist, so "tolerant" costs a loud test rather than a
+ * silent empty prompt at runtime.
+ */
+export function readPrompt(name: string): string {
+  const hit = promptCache.get(name);
+  if (hit !== undefined) return hit;
+  let text = "";
+  try {
+    text = readFileSync(join(promptsDir(), `${name}.md`), "utf8");
+  } catch {
+    text = "";
+  }
+  promptCache.set(name, text);
+  return text;
 }
 
 export async function loadPrompts(dir: string): Promise<Map<string, string>> {

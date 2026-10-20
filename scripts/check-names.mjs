@@ -15,7 +15,7 @@
  */
 
 import { readdir, readFile, stat } from "node:fs/promises";
-import { join, relative, extname } from "node:path";
+import { join, relative, extname, sep } from "node:path";
 
 const P = "p" + "i"; // the token we forbid
 const PUBLISHER = "@" + "earendil" + "-" + "works";
@@ -74,6 +74,15 @@ const SKIP_DIRS = new Set([
   "state",
 ]);
 
+/**
+ * One named exception, by design. `docs/inspiration.md` records where the GUI's
+ * product shapes came from so a later reader can judge the choices. It is a
+ * design note, not a dependency or a port: nothing there is inherited, and no
+ * foreign contract is followed. The rule exists to stop accidental inheritance,
+ * so the note is exempt and everything else stays guarded.
+ */
+const SKIP_FILES = new Set(["docs/inspiration.md"]);
+
 const MAX_BYTES = 2 * 1024 * 1024;
 
 async function* walk(dir) {
@@ -106,6 +115,7 @@ const violations = [];
 let scanned = 0;
 
 for await (const file of walk(root)) {
+  if (SKIP_FILES.has(relative(root, file).split(sep).join("/"))) continue;
   if (!SCAN_EXT.has(extname(file))) continue;
   let info;
   try {
@@ -165,6 +175,6 @@ for (const [file, vs] of [...byFile].sort()) {
 }
 console.error(`\nScanned ${scanned} text files under ${root}`);
 console.error(
-  `Rule: this repository names no other harness. See CONTEXT.md decision 11.`,
+  `Rule: this repository names no other harness. See CONTEXT.md decision 12.`,
 );
 process.exit(1);

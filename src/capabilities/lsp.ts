@@ -1487,7 +1487,7 @@ export async function startLspServers(
   };
   registry.register({
     name: "lsp_diagnostics",
-    description: "Pull cached diagnostics for one file (explicit pull only)",
+    description: "Pull cached diagnostics for one file (no push; read on demand)",
     parameters: {
       type: "object",
       properties: {

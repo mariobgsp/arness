@@ -94,14 +94,14 @@ export function grepTool(): Tool {
   return {
     name: "grep",
     description:
-      "Search file contents with a regular expression. Returns path:line:text.",
+      "Search file contents by regex; returns path:line:text.",
     source: "core",
     parameters: {
       type: "object",
       properties: {
         pattern: {
           type: "string",
-          description: "JavaScript regular expression",
+          description: "JavaScript regex",
         },
         path: {
           type: "string",
@@ -110,7 +110,7 @@ export function grepTool(): Tool {
         },
         glob: {
           type: "string",
-          description: "only search paths matching this glob, e.g. **/*.ts",
+          description: "only paths matching this glob, e.g. **/*.ts",
         },
         ignoreCase: { type: "boolean" },
         maxResults: { type: "number" },
@@ -194,7 +194,7 @@ export function grepTool(): Tool {
 export function findTool(): Tool {
   return {
     name: "find",
-    description: "Find files by glob pattern, e.g. **/*.test.ts.",
+    description: "Find files by glob, e.g. **/*.test.ts.",
     source: "core",
     parameters: {
       type: "object",
@@ -202,7 +202,7 @@ export function findTool(): Tool {
         pattern: { type: "string", description: "glob pattern" },
         path: {
           type: "string",
-          description: "directory to search (default: working directory)",
+          description: "directory to search (default: cwd)",
         },
         maxResults: { type: "number" },
       },
@@ -241,14 +241,14 @@ export function findTool(): Tool {
 export function lsTool(): Tool {
   return {
     name: "ls",
-    description: "List a directory. Directories are suffixed with /.",
+    description: "List a directory; directories end with /.",
     source: "core",
     parameters: {
       type: "object",
       properties: {
         path: {
           type: "string",
-          description: "directory (default: working directory)",
+          description: "directory (default: cwd)",
         },
         all: { type: "boolean", description: "include dotfiles" },
       },

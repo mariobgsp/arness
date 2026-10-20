@@ -32,6 +32,7 @@ import type { ArnessConfig, ReviewConfig } from "../core/config.ts";
 import { optimizeOptions, runTurn } from "../core/loop.ts";
 import type { Session } from "../core/session.ts";
 import { estimateTokens, formatCount } from "../core/tokens.ts";
+import { readPrompt } from "../core/system-prompt.ts";
 import type { Provider } from "../providers/types.ts";
 import { buildRequest } from "../optimizer/index.ts";
 import { ToolRegistry, errText, type Tool } from "../tools/registry.ts";
@@ -66,23 +67,12 @@ export const REVIEW_CAPS: ReviewCaps = {
 export const REVIEW_MIN_EVENTS = 6;
 
 /**
- * The extraction instruction. Deterministic by construction — no timestamp, no
- * session id — because it lands in a request whose prefix must stay stable.
+ * The extraction instruction, read from `assets/prompts/review.md` — the
+ * reference `spec` unit, validated by the prompt audit. Deterministic by
+ * construction — no timestamp, no session id — because it lands in a request
+ * whose prefix must stay stable.
  */
-export const REVIEW_PROMPT = `Review the work above and record only what will still be true next week.
-
-Use the memory tools and nothing else. Record:
-- standing preferences and conventions the operator stated or enforced
-- environment facts: paths, commands, versions, machine constraints
-- decisions that were made and are meant to hold
-
-Never record:
-- transcripts, or what was said and asked in this session
-- task state, plans, progress, or anything that expires when the task ends
-- summaries of code, files, or diffs
-- anything already recorded in the repository (AGENTS.md, README, code comments) or already in the memory list
-
-One or two sentences per fact, self-contained, phrased so it is useful without this conversation. Call memory_list first if you are unsure what is already stored. If nothing durable was learned, reply with the single word NOTHING and store nothing.`;
+export const REVIEW_PROMPT = readPrompt("review");
 
 export type ReviewTrigger = "manual" | "cadence" | "session_end";
 

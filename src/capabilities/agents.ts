@@ -339,7 +339,7 @@ export async function startAgentCapability(
   tryRegister(registry, {
     name: "task",
     description:
-      "Delegate to a child agent (depth-1, blocking). Returns capped JSON quoted as untrusted.",
+      "Delegate to a child agent (depth 1, blocking). Capped JSON, quoted as untrusted.",
     source: "capability",
     parameters: {
       type: "object",

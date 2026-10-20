@@ -105,11 +105,11 @@ export interface ExtManifest {
 }
 
 export function bundledExtensionsDir(cwd: string): string {
-  // Compiled binary: extensions live beside the executable (the installer
-  // copies them there); dev runs keep the repo-local ./extensions/.
-  if (import.meta.url.includes("$bunfs"))
-    return join(dirname(process.execPath), "extensions");
-  return join(cwd, "extensions");
+ // Compiled binary: extensions live beside the executable (the installer
+ // copies them there); dev runs keep the repo-local ./extensions/.
+ if (import.meta.url.includes("$bunfs"))
+  return join(dirname(process.execPath), "extensions");
+ return join(cwd, "extensions");
 }
 
 export function userExtensionsDir(configDir: string): string {

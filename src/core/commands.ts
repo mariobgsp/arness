@@ -14,6 +14,7 @@ export const SLASH_COMMANDS = [
   "/fork",
   "/branches",
   "/switch",
+  "/undo",
   "/savings",
   "/theme",
   "/skill",
@@ -78,6 +79,7 @@ export function helpText(extra?: ExtCommandTable): string {
     "/skill <name> — print one skill body on demand (bodies never auto-inject)",
     "/memory — stored facts with entry counts and budget used (injected snapshot is frozen per session)",
     "/learn — review the recent work on a fork and store durable facts; reports what it learned and what it cost",
+    "/connect [provider] [base-url] — store a provider's API key (masked prompt), list its models, activate one",
   ];
   if (extra) {
     for (const [name, rec] of [...extra.entries()].sort((a, b) =>
@@ -103,6 +105,11 @@ export interface CommandDeps {
   /** `/learn`: run a review of the working branch on a fork, then report what
    *  was learned and what it cost. Wired to the review capability. */
   learnRun?: () => Promise<string>;
+  /** `/connect <provider> [base-url]`: ask for the key, read the provider's
+   *  live model list, write the key to auth.json and the choice to arness.json.
+   *  Undefined in a front-end that cannot ask for a secret (the cockpit calls
+   *  the same flow over HTTP instead). */
+  connectRun?: (args: string[]) => Promise<string>;
 }
 
 /** Run a parsed slash command. Validates everything BEFORE touching the log, so
@@ -154,6 +161,30 @@ export async function runLocal(
       const branch = await deps.session.forkBranch(at);
       return { output: `forked ${branch.id} at ${at}`, quit: false };
     }
+    case "/undo": {
+      if (cmd.args.length > 0)
+        throw new CommandError("/undo takes no arguments");
+      // "Undo" here means FORK-AND-SWITCH, never deletion: the log is
+      // append-only, and a branch pointer costs nothing and loses nothing. The
+      // old turn stays on its own branch, visible in /branches.
+      const events = deps.session.eventsOf();
+      let lastUser = -1;
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        if (events[i]?.kind === "user_message") {
+          lastUser = i;
+          break;
+        }
+      }
+      if (lastUser <= 0)
+        throw new CommandError("/undo: nothing to undo (no earlier turn)");
+      const at = events[lastUser - 1]?.id;
+      if (!at) throw new CommandError("/undo: nothing to undo (no earlier turn)");
+      const branch = await deps.session.forkBranch(at);
+      return {
+        output: `undone: forked ${branch.id} at ${at} (the old turn is intact — /branches, /switch)`,
+        quit: false,
+      };
+    }
     case "/switch": {
       if (cmd.args.length !== 1 || !cmd.args[0])
         throw new CommandError("usage: /switch <branchId>");
@@ -204,6 +235,13 @@ export async function runLocal(
       if (!deps.learnRun)
         throw new CommandError("/learn: no review capability loaded");
       return { output: await deps.learnRun(), quit: false };
+    }
+    case "/connect": {
+      if (!deps.connectRun)
+        throw new CommandError(
+          "/connect: this front-end cannot ask for a key; use a terminal, or the cockpit's connect panel",
+        );
+      return { output: await deps.connectRun(cmd.args), quit: false };
     }
     default: {
       if (extra) {

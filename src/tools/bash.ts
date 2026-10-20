@@ -30,8 +30,8 @@ export function bashTool(options: BashOptions = {}): Tool {
   return {
     name: "bash",
     description: IS_WIN
-      ? "Run a shell command with cmd. Returns combined stdout and stderr."
-      : "Run a shell command with bash -lc. Returns combined stdout and stderr.",
+      ? "Run a shell command with cmd; returns stdout and stderr combined."
+      : "Run a shell command with bash -lc; returns stdout and stderr combined.",
     source: "core",
     parameters: {
       type: "object",

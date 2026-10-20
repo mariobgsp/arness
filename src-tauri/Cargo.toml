@@ -1,0 +1,22 @@
+[package]
+name = "arness-desktop"
+version = "0.0.0"
+description = "The arness desktop shell: a native window over the same loopback cockpit."
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+# Not new to the tree -- tauri already pulls it in. It is named only because
+# SIGTERM has to become an ordinary exit, or a killed shell leaves the cockpit
+# running with the port and its session loop still held.
+libc = "0.2"
+
+# Deliberately no serde, no url, no tauri plugins. A window button takes a
+# `String` action and `tauri::Url` is re-exported, so the three obvious
+# dependencies have nothing left to do.

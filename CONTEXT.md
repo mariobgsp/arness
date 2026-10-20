@@ -44,26 +44,59 @@ anything else. Two things it does that a conventional harness does not:
   extensions.**
 - **Extension** — user-authored module registering tools/commands/hooks. Always
   optional; removing every extension must leave a fully working harness.
+- **Figure** — a persistent assistant identity you author and return to. A
+  **Role** promoted from ephemeral subagent spawn-craft: it gains its own
+  sessions, its own durable rules, and its own place in the cockpit. Not a
+  subagent (those are spawned per task and discarded); not an extension (those
+  add capabilities, not identity).
+- **Cockpit** — the GUI surface, reached via `arness gui`. A front-end, not a
+  second harness: same core, same store, same loop, one process.
+- **Derived index** — a `node:sqlite` read model built *from* the session log.
+  Disposable, rebuildable, never authoritative, never hand-edited.
+- **Figure switch** — a distinct cache-miss cause: a different figure means a
+  different system prefix, so a re-read on switch is expected, not a fault.
 
 ## Boundaries (the load-bearing rule)
 
-    core  = loop, session store, context view, providers, tools, TUI,
-            capabilities (incl. memory and token accounting)
+    core  = loop, session store, context view, providers, tools, TUI, host,
+            cockpit (incl. memory and token accounting)
     ext   = optional plugins; never required, never a core dependency
+
+**One host, two front-ends.** The TUI and the cockpit are both core, and both sit
+on a single `createSessionHost()` (`src/core/session-host.ts`) that assembles
+config, session, capabilities and extensions. There is exactly one implementation
+of "start a working session". Neither front-end is required by the other, and each
+is verified alone.
+
+This is a different object from the *extension* host (`src/ext/host.ts`,
+`ArnessHost`) — that one is per-extension and revocable, this one is
+whole-process and not. The distinct names are load-bearing.
 
 Browser search and agent/subagent delegation are **capabilities** — born with the
 harness. Extensions exist for your additions, and for third-party integration later.
 
 ## Locked decisions
 
-1. **Runtime: node v26.8.1 with native TS type-stripping. No bundler, no build step.**
+1. **Runtime: node v26.8.1 with native TS type-stripping. No bundler, no build step
+   for the CLI, the TUI or the cockpit server.**
    Node is already installed and strips types by default, `node --test` is built in,
    and `tsconfig` covers checking. A compiled single-binary approach would add roughly
    89 MB of runtime for a personal CLI that already has a runtime. Consequences
    accepted: ESM only, real `.ts` extensions on relative imports, and **erasable syntax
    only** (no enum, namespace, parameter properties, decorators), enforced by
-   `erasableSyntaxOnly` plus a `tsc --noEmit` check. `typescript` is the only
-   devDependency.
+   `erasableSyntaxOnly` plus a `tsc --noEmit` check.
+
+   **One exception, and it is bounded: the desktop shell.** `src-tauri/` is a Rust
+   crate whose whole job is to run `arness gui --no-open`, read the loopback URL that
+   server prints, and point a frameless webview at it. It is not the CLI runtime — the
+   CLI and the cockpit server are still node — and it owns no session, no transport and
+   no agent logic. The 89 MB above does not apply to it: it adds about 5 MB and buys a
+   native window over a front-end that already exists. In development it resolves
+   `arness` from `PATH`; a release bundle carries the binary beside the executable.
+   Everything else still holds for it: the front-end remains hand-written with no
+   framework, no bundler and no build step, and its colour still comes only from the 12
+   theme tokens below. `typescript` is the only devDependency of the node side; cargo
+   is the shell's.
 2. **Own extension API.** No compatibility shim with any other harness. Port existing
    local extensions by hand; inherit no foreign contracts.
 3. **Own asset formats** for skills, prompts, roles and memory. Foreign frontmatter
@@ -115,10 +148,16 @@ harness. Extensions exist for your additions, and for third-party integration la
     the ledger records the miss regardless, so `/savings` can total it. Note the
     ceiling: the newest tokens can never be cached, so 100% is unreachable and a low
     aggregate usually means short sessions, not a broken prefix.
-12. **Zero foreign references.** No code, config, default, runtime path, identifier,
-    user-facing string or document in this repository names another harness. A guard
-    (`scripts/check-names.mjs`) fails the repo if one appears. Decisions here are
-    stated on their own reasoning, never on "the other one does X".
+12. **Zero foreign references, mechanically checked.** No code, config, default,
+    runtime path, identifier or user-facing string in this repository names another
+    harness, its packages, or its publisher. A guard (`scripts/check-names.mjs`)
+    fails the repo if one appears; it scans source, config, and docs, and forbids
+    one bare token, one scope, and a fixed package list. Decisions here are stated
+    on their own reasoning, never on "the other one does X". Design references for
+    humans live in `docs/inspiration.md`, which the guard skips by name — the rule
+    exists to prevent accidental *inheritance of a foreign contract*, and a
+    design note is not inheritance. The guard enforces what it can check; it does
+    not extend to prose it was never written to parse.
 
 ## Memory and auto-learn (locked)
 
@@ -155,10 +194,17 @@ cache **by construction** rather than by special-casing — that is what makes t
 here. Every review writes a ledger row, so `/savings` reports what auto-learn cost and
 what it produced.
 
-**Feedback.** Memory gets accounting: each entry tracks injection count and last-selected
-turn, and the ledger records whether each review yielded anything. An entry never
-selected, and a review that never writes, are both visible — the signal for tuning
-cadence or switching it off.
+**Feedback.** Memory gets accounting: each entry tracks injection count and
+last-selected turn, and the ledger records whether each review yielded anything.
+An entry never selected, and a review that never writes, are both visible — the
+signal for tuning cadence or switching it off.
+
+> **Now implemented.** `MemoryEntry` carries `injections` and `lastTurn`, written
+> through the memory manager's own drift-guarded writer so a usage bump can never
+> overwrite a hand edit. `/memory` reports both, plus the count of stored facts
+> that did not fit the inject budget — an entry that never fits never reaches the
+> model, and counting it as injected would be a lie. Selection and rendering share
+> one `budgetedEntries()` so the two can never disagree.
 
 **Scope.** Global only. No per-project memory in v0.
 
@@ -207,18 +253,78 @@ daemon and is not a pure-TS asset.
 ## Non-goals
 
 Not v0, and not to be smuggled in early: plugin marketplace, multi-user or remote
-sessions, cloud sync, a web UI, a database, a service framework, config compatibility
-with any other harness. No dependency without a written justification in the plan.
+sessions, cloud sync, config compatibility with any other harness. No dependency
+without a written justification in the plan.
+
+**Amended (see `GUI-PLAN.md`):** a web UI, a database and a service framework are
+in scope, narrowly. `arness gui` serves a local browser cockpit — loopback bind
+only, one user, one session at a time. Its index is a **derived** read model over
+the session log, rebuildable and never authoritative. This is not a service
+framework and not a second harness: there is no auth beyond a per-launch token, no
+sharing, and no second writer of record.
 
 ## Layout (provisional — the planner confirms)
 
     src/main.ts            entry: parse args, wire core
-    src/core/              loop, session, context, config, tokens
+    src/core/              loop, session, session-host, context, config, tokens
     src/providers/         wire adapters
     src/tools/             registry + built-ins
-    src/capabilities/      mcp, lsp, search, agents, memory
+    src/capabilities/      mcp, lsp, search, agents, memory, prompts
     src/optimizer/         the request seam + RTK + savings ledger
     src/tui/               render + theme (omarchy)
+    src/gui/               cockpit: server, derived index, client, figures
     src/ext/               extension contract — the only stable public seam
-    assets/                imported skills, prompts, roles, omarchy template
+    assets/                imported skills, prompts, roles, figures, omarchy template
+    assets/prompts/        arness-owned prompt text: *.md units, *.demands.md,
+                           budgets.md. Audited by `prompt_audit`
     scripts/check-names.mjs  guard: no foreign harness references
+
+## Cockpit (locked)
+
+**Shape.** `arness gui` serves a local browser cockpit over the same core the
+TUI uses. One process, one session, one loop, one host (`createHost()`). The TUI
+is **not** deprecated; **three front-ends** — TUI, browser cockpit, and the
+desktop shell under `src-tauri/` (decision #1) — are permanent, all three are
+served by the same cockpit server, and each is verified alone.
+
+**Storage.** The session JSONL remains the only authoritative record. The
+`node:sqlite` index is a derived read model — rebuildable by `reindex`,
+disposable, never hand-edited. `node:sqlite` is stdlib, so this adds no
+dependency; `PLAN.md`'s "no sqlite" meant the npm package, not the platform
+module. Index rows are written through from the loop, not polled, so the graph is
+current mid-turn.
+
+**Figures.** A figure is a `Role` promoted to a persistent identity: a file in
+the config dir with its own sessions and durable rules. Created by naming it and
+writing one rules field, then chatting — no wizard. Memory stays global; only
+the rules differ. One active turn at a time. Each figure has its own
+`systemHash`, so switching costs one re-read, recorded as a **figure switch**
+and labelled as expected rather than as a cache fault. Selected with
+`--figure <name>`; an unknown name is an error listing what exists, never a
+silent fall back to the plain harness.
+
+**Approvals.** Core, not an extension — an extension is removable, and a safety
+default cannot be. A rule is `{tool, path?, decision}` where the decision is
+`allow` | `ask` | `deny`, and the default for anything unmatched is **`ask`**. A
+scoped rule beats an unscoped one, and a `deny` anywhere in the matched set is
+final, so a broad `allow` can never re-open a narrow `deny`. A rule with an
+unrecognised verdict is dropped, never defaulted to allow. A rule that says
+`ask` with nobody to ask **refuses**: print mode and any front-end without a
+prompt fail closed, because a prompt that timed out into "allow" is worse than
+no prompt at all.
+
+**Session manager.** FTS5 search across all sessions (no model call, no token
+cost), a locally computed status recap, a GUI-only `/diff` against `HEAD`, and
+`/undo` as fork-and-switch. `/undo` adds no delete path: the log is append-only
+and stays that way. Branch semantics remain pointer-based.
+
+**Not ported, deliberately.** No `/compress` or `/focus` — they are LLM
+summarization, and decision #5 holds. No `/rollback` or `/snapshot` — those
+snapshot the working tree, not the conversation. No figure sharing, no per-figure
+memory, no concurrent multi-figure turns, no scheduled routines, no model pricing
+table, no cache-TTL tracking.
+
+**Security.** `bash` is unrestricted and this is not a sandbox. The server binds
+`127.0.0.1` only, uses a per-launch random token (never in a query string),
+enforces a strict `Origin`/`Host` check, and sends no CORS headers. This hardens
+against local cross-origin access; it is not a security boundary.

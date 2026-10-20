@@ -18,6 +18,8 @@ import {
   type TurnUsage,
 } from "./tokens.ts";
 import type { Session } from "./session.ts";
+import type { Event, EventKind } from "./events.ts";
+import { decide, type ApprovalTable, type ApprovalVerdict } from "./approvals.ts";
 import type {
   Provider,
   StreamDelta,
@@ -33,8 +35,35 @@ import {
   detectCacheMiss,
   ledgerRow,
   ledgerSignals,
+  usageEventData,
   type LedgerRow,
 } from "../optimizer/report.ts";
+
+/** Union of per-step filter hit counts, for the turn roll-up. */
+function mergeHits(
+  a: Record<string, number>,
+  b: Record<string, number> | undefined,
+): Record<string, number> {
+  if (b === undefined) return a;
+  const out = { ...a };
+  for (const [k, v] of Object.entries(b)) out[k] = (out[k] ?? 0) + v;
+  return out;
+}
+
+/** Tool arguments arrive as the raw JSON string the provider streamed. An
+ *  approval rule that scopes on a path needs them as an object; anything
+ *  unparseable becomes `{}`, which matches no path scope and therefore never
+ *  accidentally allows. */
+function parseToolArgs(raw: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
 import type { ToolContext, ToolRegistry } from "../tools/registry.ts";
 
 export type LoopEvent =
@@ -75,9 +104,24 @@ export interface LoopDeps {
   totals?: SessionTotals;
   /** Extra optimizer options (tests, dry snapshots). */
   optimize?: Partial<OptimizeOptions>;
-}
-
-export type StreamKind = "text" | "reasoning" | "tool_call";
+  /** Why this turn's prefix is expected to differ from the last one on this
+   *  branch. Set by the cockpit when a figure switch is the cause, so the
+   *  re-read is labelled expected instead of being reported as our bug. */
+  cacheReason?: string;
+  /** The figure this turn belongs to, when one is in play. */
+  figure?: string | null;
+  /** Core approval rules. Absent means "no table", which still asks: the
+   *  default is `ask`, so a missing table is the safe state, not an open one. */
+  approvals?: ApprovalTable;
+  /** Called when a rule says `ask`. Return true to proceed. A front-end with no
+   *  way to ask (print mode) passes one that refuses, so an unanswerable prompt
+   *  fails closed. */
+  confirm?: (approval: ApprovalVerdict, call: WireToolCall) => Promise<boolean>;
+  /** Called after every event is appended AND indexed. The derived index hooks
+   *  in here rather than the loop importing `src/gui/`, which would invert the
+   *  core/ext-style boundary: a turn must not know that a read model exists. */
+  onEvent?: (event: Event) => void | Promise<void>;
+}export type StreamKind = "text" | "reasoning" | "tool_call";
 
 export interface ExtToolGate {
   turnStart(input: string): void | Promise<void>;
@@ -155,6 +199,28 @@ export async function runTurn(
   const emit = deps.emit ?? ((): void => {});
   const now = deps.now ?? ((): number => Date.now());
   const maxSteps = Math.max(1, deps.maxSteps ?? 8);
+  /**
+   * The ONLY way this loop appends. Routing all eleven call sites through one
+   * helper is what makes `onEvent` reliable: a site cannot forget it, so the
+   * derived index cannot silently fall behind the log. An index failure is
+   * reported and swallowed — observability never fails a turn.
+   */
+  const append = async (
+    kind: EventKind,
+    data: Record<string, unknown>,
+  ): Promise<Event> => {
+    const event = await deps.session.appendEvent(kind, data);
+    if (deps.onEvent === undefined) return event;
+    try {
+      await deps.onEvent(event);
+    } catch (err) {
+      emit({
+        type: "error",
+        message: `index write failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+    return event;
+  };
   const toolCtx: ToolContext = {
     cwd: deps.cwd,
     ...(deps.signal ? { signal: deps.signal } : {}),
@@ -169,11 +235,14 @@ export async function runTurn(
   // Every provider call in the turn, rolled up at the end; an abort before the
   // first step still returns a well-formed usage record.
   const stepUsages: TurnUsage[] = [];
+  /** Priced per-provider-call rows, so the turn roll-up can aggregate the cache
+   *  diagnosis without re-reading the ledger. */
+  const stepRows: LedgerRow[] = [];
   let firstTokenAt: number | null = null;
 
   emit({ type: "turn_start", input });
   await gateCall(deps.ext, (g) => g.turnStart(input));
-  await deps.session.appendEvent("user_message", { text: input });
+  await append("user_message", { text: input });
   // Once per turn, not per step: the ledger only grows at the end of a step, so
   // the request stays byte-identical across the steps of one turn. The same read
   // also yields this branch's previous row, so cache-miss detection is free.
@@ -212,7 +281,7 @@ export async function runTurn(
       if (report.refused) {
         turnError = report.refused;
         emit({ type: "error", message: turnError });
-        await deps.session.appendEvent("error", {
+        await append("error", {
           reason: "prompt_too_large",
           message: turnError,
         });
@@ -258,7 +327,7 @@ export async function runTurn(
         deps.signal?.aborted !== true;
       if (streamed.content !== "" && !truncated) text = streamed.content;
 
-      await deps.session.appendEvent("assistant_message", {
+      await append("assistant_message", {
         text: streamed.content,
         reasoning: streamed.reasoning,
         model: streamed.model ?? request.model,
@@ -268,7 +337,7 @@ export async function runTurn(
       });
       if (truncated) {
         turnError = `stream ended without [DONE] or a finish_reason after ${streamed.chars} chars`;
-        await deps.session.appendEvent("error", {
+        await append("error", {
           reason: "truncated_stream",
           message: turnError,
         });
@@ -288,7 +357,7 @@ export async function runTurn(
       let bodyFailed = false;
       try {
         for (const call of calls) {
-          await deps.session.appendEvent("tool_call", {
+          await append("tool_call", {
             callId: call.id,
             name: call.name,
             args: call.args,
@@ -299,8 +368,43 @@ export async function runTurn(
           if (deps.signal?.aborted || truncated) break;
           emit({ type: "tool_call", call });
           // The sole veto gate: a veto skips exactly this run and writes a
-          // reasoned ok:false result. Siblings are unaffected.
-          const verdict = await gateCheck(deps.ext, call.name, call.args);
+          // reasoned ok:false result. Siblings are unaffected. Two gates stack
+          // here — the extension's veto, then the core approval table — and
+          // either one is enough to stop a call.
+          const extVerdict = await gateCheck(deps.ext, call.name, call.args);
+          // A path-scoped rule needs the arguments as an object, and `args`
+          // arrives as the raw JSON string the provider sent. Unparseable args
+          // mean an EMPTY object: no path can match, so a scoped rule cannot
+          // accidentally allow a call whose arguments nobody could read.
+          const parsedArgs = parseToolArgs(call.args);
+          const approval =
+            deps.approvals === undefined
+              ? null
+              : decide(deps.approvals, { tool: call.name, args: parsedArgs });
+          // A rule that says `ask` with nobody to ask REFUSES. Failing open here
+          // would mean a headless `arness -p` silently runs whatever the model
+          // asked for, which is exactly what the rule was written to stop.
+          const asked =
+            approval !== null && approval.decision === "ask"
+              ? deps.confirm === undefined
+                ? false
+                : await deps.confirm(approval, {
+                    id: call.id,
+                    name: call.name,
+                    args: call.args,
+                  })
+              : null;
+          const verdict =
+            extVerdict.veto === true
+              ? extVerdict
+              : approval !== null && approval.decision === "deny"
+                ? { veto: true, reason: approval.reason }
+                : approval !== null && approval.decision === "ask" && asked === false
+                  ? { veto: true, reason: `${call.name} was not approved` }
+                  : { veto: false };
+          if (asked !== null)
+            emit({ type: "notice", kind: "approval", message: approval?.reason ?? "" });
+          const startedAt = now();
           const outcome =
             verdict.veto === true
               ? {
@@ -309,17 +413,30 @@ export async function runTurn(
                     verdict.reason ?? `blocked by extension: ${call.name}`,
                 }
               : await deps.registry.run(call.name, call.args, toolCtx);
+          // Instrument: the loop used to read only `ok` and `output` and throw
+          // `meta` away, so a subagent's role/depth/tokens/truncated and any
+          // future tool's own counters never reached the log. Duration and the
+          // result's byte size are recorded here, where they are actually known.
+          const durationMs = Math.max(0, now() - startedAt);
+          const bytesOut = Buffer.byteLength(outcome.output, "utf8");
+          const meta =
+            outcome.meta !== undefined && outcome.meta !== null
+              ? outcome.meta
+              : undefined;
           emit({
             type: "tool_result",
             name: call.name,
             ok: outcome.ok,
             output: outcome.output,
           });
-          await deps.session.appendEvent("tool_result", {
+          await append("tool_result", {
             callId: call.id,
             name: call.name,
             ok: outcome.ok,
             output: outcome.output,
+            durationMs,
+            bytesOut,
+            ...(meta !== undefined ? { meta } : {}),
           });
           await gateCall(deps.ext, (g) =>
             g.noteTool(call.name, outcome.ok, outcome.output),
@@ -335,7 +452,7 @@ export async function runTurn(
           for (const call of calls) {
             // Only declared-and-unrun calls may be stubbed.
             if (!declared.has(call) || ran.has(call)) continue;
-            await deps.session.appendEvent("tool_result", {
+            await append("tool_result", {
               callId: call.id,
               name: call.name,
               ok: false,
@@ -363,25 +480,6 @@ export async function runTurn(
         }
       }
 
-      // usage lands last in the step: the event order the log promises is
-      // user_message -> assistant_message -> tool_call -> tool_result -> usage
-      await deps.session.appendEvent("usage", {
-        scope: "step",
-        model: usage.model,
-        step,
-        estInput: usage.estInput,
-        input: usage.input,
-        output: usage.output,
-        reasoning: usage.reasoning,
-        cachedRead: usage.cachedRead,
-        cacheWrite: usage.cacheWrite,
-        ttftMs: usage.ttftMs,
-        durationMs: usage.durationMs,
-        tokPerSec: usage.tokPerSec,
-        estimated: usage.estimated,
-        stopReason: streamed.stopReason,
-      });
-
       const row = ledgerRow({
         report,
         usage,
@@ -389,12 +487,32 @@ export async function runTurn(
         branchId: deps.session.currentBranchId,
         prevCachedRead: previousRow?.cachedRead ?? null,
         aborted: streamed.aborted || deps.signal?.aborted === true,
+        cacheReason: deps.cacheReason ?? "",
+        figure: deps.figure ?? null,
       });
       // Priced before anything is written, so the row on disk is self-describing:
       // the ledger always records the miss and its token cost, whether or not the
       // notice is enabled. Only the talking is configurable.
       const notice = detectCacheMiss(previousRow, row);
-      if (notice) row.cacheMiss = true;
+      if (notice) {
+        row.cacheMiss = true;
+        if (row.cacheReason === "") row.cacheReason = notice.kind;
+      }
+
+      // usage lands last in the step: the event order the log promises is
+      // user_message -> assistant_message -> tool_call -> tool_result -> usage.
+      // The event carries the priced row, so the derived index never has to read
+      // the ledger back and the two can never disagree about a token count.
+      await append(
+        "usage",
+        usageEventData(row, "step", {
+          step,
+          durationMs: usage.durationMs,
+          estimated: usage.estimated,
+          stopReason: streamed.stopReason,
+        }),
+      );
+
       if (deps.ledgerPath) {
         try {
           await appendLedger(row, deps.ledgerPath);
@@ -410,6 +528,7 @@ export async function runTurn(
       if (notice && deps.config.notices.cacheMiss)
         emit({ type: "notice", kind: notice.kind, message: notice.message });
       previousRow = row;
+      stepRows.push(row);
 
       if (streamed.aborted || deps.signal?.aborted === true) {
         aborted = true;
@@ -430,7 +549,7 @@ export async function runTurn(
     turnError = err instanceof Error ? err.message : String(err);
     emit({ type: "error", message: turnError });
     try {
-      await deps.session.appendEvent("error", {
+      await append("error", {
         reason: "provider_error",
         message: turnError,
       });
@@ -449,7 +568,11 @@ export async function runTurn(
   // One turn-scoped usage event: the per-call rows above are what the provider
   // charged, this is what the turn cost. It is the line print mode shows.
   if (steps > 0) {
-    await deps.session.appendEvent("usage", {
+    // The turn roll-up is derived from the step rows, so it carries their
+    // aggregate cache diagnosis too: a turn whose only step re-read tokens has
+    // a cost the graph must be able to show without re-reading the ledger.
+    const last = stepRows[stepRows.length - 1];
+    await append("usage", {
       scope: "turn",
       model: rolled.model,
       steps,
@@ -459,16 +582,43 @@ export async function runTurn(
       reasoning: rolled.reasoning,
       cachedRead: rolled.cachedRead,
       cacheWrite: rolled.cacheWrite,
+      missedTokens: Math.max(0, rolled.input - rolled.cachedRead),
+      rereadTokens: stepRows.reduce((n, r) => n + r.rereadTokens, 0),
+      cacheMiss: stepRows.some((r) => r.cacheMiss),
+      cacheReason: deps.cacheReason ?? last?.cacheReason ?? "",
+      systemHash: last?.systemHash ?? "",
+      stablePrefixHash: last?.stablePrefixHash ?? "",
+      rtk: stepRows.reduce(
+        (acc, r) => ({
+          bytesBefore: acc.bytesBefore + (r.rtk?.bytesBefore ?? 0),
+          bytesAfter: acc.bytesAfter + (r.rtk?.bytesAfter ?? 0),
+          changed: acc.changed + (r.rtk?.changed ?? 0),
+          failOpen: acc.failOpen + (r.rtk?.failOpen ?? 0),
+          savedTokens: acc.savedTokens + (r.rtk?.savedTokens ?? 0),
+          filters: [...new Set([...acc.filters, ...(r.rtk?.filters ?? [])])],
+          filterHits: mergeHits(acc.filterHits, r.rtk?.filterHits),
+        }),
+        {
+          bytesBefore: 0,
+          bytesAfter: 0,
+          changed: 0,
+          failOpen: 0,
+          savedTokens: 0,
+          filters: [] as string[],
+          filterHits: {} as Record<string, number>,
+        },
+      ),
       ttftMs: rolled.ttftMs,
       durationMs: rolled.durationMs,
       tokPerSec: rolled.tokPerSec,
       estimated: rolled.estimated,
+      aborted,
       toolCalls,
     });
   }
   const turnDone = countTurn(totals);
   if (aborted) {
-    await deps.session.appendEvent("error", {
+    await append("error", {
       reason: "aborted",
       turnMs: now() - turnStartedAt,
     });

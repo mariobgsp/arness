@@ -11,6 +11,7 @@ export type KeyAction =
   | { kind: "quit" }
   | { kind: "eof" }
   | { kind: "spacing" }
+  | { kind: "togglePanel" }
   | { kind: "history"; dir: 1 | -1 }
   | { kind: "move"; dir: 1 | -1 }
   | { kind: "home" }
@@ -36,6 +37,8 @@ export function keyToAction(key: Keypress): KeyAction {
         return { kind: "eof" };
       case "l":
         return { kind: "spacing" };
+      case "t":
+        return { kind: "togglePanel" };
       case "a":
         return { kind: "home" };
       case "e":

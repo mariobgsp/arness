@@ -7,18 +7,11 @@
 
 import { parseArgs } from "node:util";
 import { realpathSync } from "node:fs";
-import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import { loadConfig, resolveLimits, type ArnessConfig } from "./core/config.ts";
 import { createCoalescer } from "./core/render.ts";
-import { openSession, sessionDir } from "./core/session.ts";
-import { loadSkills, renderSkillsIndex, type Skill } from "./core/skills.ts";
-import {
-  assembleSystemPrompt,
-  findProjectAgents,
-  readTextOrEmpty,
-} from "./core/system-prompt.ts";
 import { formatCount, formatTotals, formatTurnLine } from "./core/tokens.ts";
 import { buildRequest, humanBytes } from "./optimizer/index.ts";
 import {
@@ -30,44 +23,15 @@ import {
   summarize,
   type LedgerRow,
 } from "./optimizer/report.ts";
-import { createOpenAIProvider } from "./providers/openai.ts";
-import { startMcpServers, stopMcpServers } from "./capabilities/mcp.ts";
-import { startLspServers, stopLspServers } from "./capabilities/lsp.ts";
-import {
-  SEARCH_SYSTEM_NOTE,
-  startSearchCapability,
-  stopSearchCapability,
-} from "./capabilities/search.ts";
-import {
-  startAgentCapability,
-  stopAgentCapability,
-} from "./capabilities/agents.ts";
-import { startTodoCapability } from "./capabilities/todo.ts";
-import {
-  startTodoGuard,
-  type TodoGuardManager,
-} from "./capabilities/todo-guard.ts";
-import { startMemoryCapability } from "./capabilities/memory.ts";
-import {
-  formatReview,
-  startReviewCapability,
-  type ReviewOutcome,
-} from "./capabilities/review.ts";
-import { bashTool } from "./tools/bash.ts";
-import { editTool, readTool, writeTool } from "./tools/fs.ts";
-import { ToolRegistry } from "./tools/registry.ts";
-import { findTool, grepTool, lsTool } from "./tools/search.ts";
-import { SLASH_COMMANDS } from "./core/commands.ts";
+import { createSessionHost } from "./core/session-host.ts";
+import { runConnect } from "./core/connect.ts";
+import type { Ask } from "./core/connect.ts";
+import { formatReview } from "./capabilities/review.ts";
 import {
   runTurn,
   optimizeOptions,
-  type ExtToolGate,
   type TurnResult,
 } from "./core/loop.ts";
-import { HookBus } from "./ext/hooks.ts";
-import { ExtensionLoader } from "./ext/loader.ts";
-import type { ExtCommandTable } from "./core/commands.ts";
-import { bundledExtensionsDir, userExtensionsDir } from "./ext/types.ts";
 
 /** Release tag baked in at build time (`--define arnessVersion:"…"`).
  *  Falls back to the env only for dev runs, where no build step exists. */
@@ -84,62 +48,38 @@ function resolveVersion(): string {
 const VERSION = resolveVersion();
 
 /**
- * Deterministic by construction: no timestamp, no date, no session counter.
- * A per-turn timestamp here would invalidate the prompt prefix every request.
- * This is the PROSE part only — the session prompt is assembled once by
- * `composeSystemPrompt` below (prose + AGENTS.md + skills index + memory).
+ * Re-exported from `core/host.ts` so anything that imported these from `main`
+ * keeps working. The assembly moved; the public names did not.
  */
-const DEFAULT_SYSTEM_PROMPT = `You are arness, a local coding harness running on the user's machine.
-Use the tools to inspect the filesystem and run commands instead of guessing.
-Answer in the user's language, keep it short, and do not narrate tool use.
-${SEARCH_SYSTEM_NOTE}`;
-
-/**
- * The session's ONE system prompt. Assembled once at session start and passed
- * unchanged to every loop the session runs — print, TUI, and child agents.
- * Re-composing per turn (re-reading memory, rescanning skills) would shift the
- * cached prefix on every write and the optimizer would report it as a cache
- * break, correctly.
- */
-export async function composeSystemPrompt(
-  cfg: ArnessConfig,
-  skills: Map<string, Skill>,
-  memory: string,
-): Promise<string> {
-  return assembleSystemPrompt({
-    prose: DEFAULT_SYSTEM_PROMPT,
-    globalAgents: await readTextOrEmpty(join(cfg.configDir, "AGENTS.md")),
-    projectAgents: await findProjectAgents(cfg.cwd),
-    skillsIndex: renderSkillsIndex(skills, {
-      maxEntries: cfg.skills.maxEntries,
-      maxChars: cfg.skills.maxIndexChars,
-    }),
-    ponytail: "",
-    memory,
-  });
-}
-
-/** Duplicate names inside one skills root are a load-time loss the prompt alone
- *  cannot show; say it once, on stderr, before the UI owns the terminal. */
-function reportSkillProblems(problems: string[]): void {
-  for (const p of problems) process.stderr.write(`arness: skills: ${p}\n`);
-}
-
-/** `/skill <name>` reader over the frozen map: full bodies on explicit demand
- *  only, never injected into the prompt. */
-export function skillReader(
-  skills: Map<string, Skill>,
-): (name: string) => Promise<string | null> {
-  return async (name) => skills.get(name)?.body ?? null;
-}
+export {
+  buildExtSystem,
+  buildRegistry,
+  composeSystemPrompt,
+  memoryDir,
+  skillReader,
+  type ExtSystem,
+} from "./core/session-host.ts";
 
 export const USAGE = `arness — a local AI coding harness
 
 usage: arness [options] [prompt]
+       arness gui [--figure <name>] [--port <n>] [--no-open]
+       arness reindex
+
+commands:
+  gui                   serve the browser cockpit on 127.0.0.1 and open it
+  reindex               rebuild the derived index from the session logs
 
 options:
   -p, --print <text>    run one turn and print the answer, then exit
       --tui             interactive inline TUI (default when stdio is a TTY)
+      --gui             same as the \`gui\` command
+      --figure <name>   run the cockpit as this figure
+      --port <n>        cockpit port (default: an ephemeral one)
+      --no-open         do not open a browser
+      --desktop         the desktop shell owns the window: draw the title
+                        strip and the window buttons. Set by src-tauri/.
+      --reindex         same as the \`reindex\` command
       --dry-run         print the optimizer report and send no request
       --model <id>      model id (default: config)
       --base-url <url>  provider base URL (default: config)
@@ -156,6 +96,12 @@ options:
 export interface Cli {
   print?: string;
   tui: boolean;
+  gui: boolean;
+  reindex: boolean;
+  figure?: string;
+  port?: string;
+  noOpen: boolean;
+  desktop: boolean;
   dryRun: boolean;
   model?: string;
   baseUrl?: string;
@@ -170,6 +116,13 @@ export interface Cli {
   positionals: string[];
 }
 
+/** `arness gui` as a bare subcommand, so the documented invocation works
+ *  without a flag. Only the exact word counts: `gui` inside a prompt is a
+ *  prompt, not a command. */
+function positionalsIncludes(positionals: string[], word: string): boolean {
+  return positionals.length > 0 && positionals[0] === word;
+}
+
 export function parseCli(argv: string[]): Cli {
   const parsed = parseArgs({
     args: argv,
@@ -178,6 +131,12 @@ export function parseCli(argv: string[]): Cli {
     options: {
       print: { type: "string", short: "p" },
       tui: { type: "boolean" },
+      gui: { type: "boolean" },
+      reindex: { type: "boolean" },
+      figure: { type: "string" },
+      port: { type: "string" },
+      "no-open": { type: "boolean" },
+      desktop: { type: "boolean" },
       "dry-run": { type: "boolean" },
       model: { type: "string" },
       "base-url": { type: "string" },
@@ -195,6 +154,13 @@ export function parseCli(argv: string[]): Cli {
   return {
     ...(typeof v.print === "string" ? { print: v.print } : {}),
     tui: v.tui === true,
+    gui: v.gui === true || positionalsIncludes(parsed.positionals, "gui"),
+    reindex:
+      v.reindex === true || positionalsIncludes(parsed.positionals, "reindex"),
+    ...(typeof v.figure === "string" ? { figure: v.figure } : {}),
+    ...(typeof v.port === "string" ? { port: v.port } : {}),
+    noOpen: v["no-open"] === true,
+    desktop: v.desktop === true,
     dryRun: v["dry-run"] === true,
     ...(typeof v.model === "string" ? { model: v.model } : {}),
     ...(typeof v["base-url"] === "string" ? { baseUrl: v["base-url"] } : {}),
@@ -208,78 +174,6 @@ export function parseCli(argv: string[]): Cli {
     version: v.version === true,
     positionals: parsed.positionals,
   };
-}
-
-export function buildRegistry(): ToolRegistry {
-  const registry = new ToolRegistry();
-  for (const tool of [
-    readTool(),
-    writeTool(),
-    editTool(),
-    grepTool(),
-    findTool(),
-    lsTool(),
-    bashTool(),
-  ]) {
-    registry.register(tool);
-  }
-  return registry;
-}
-
-/** The store lives under the state dir, never anywhere else: the only writer
- *  of an arness-owned memory file is this harness. */
-export function memoryDir(cfg: ArnessConfig): string {
-  return join(cfg.stateDir, "memory");
-}
-
-/** A review the operator did not ask for speaks once on stderr; a skip (the
- *  common case, and the whole default configuration) says nothing. */
-async function noticeReview(
-  run: () => Promise<ReviewOutcome | null>,
-): Promise<void> {
-  try {
-    const outcome = await run();
-    if (outcome !== null && outcome.status !== "skipped")
-      console.error(`arness: ${formatReview(outcome)}`);
-  } catch {
-    // a review never fails the run that triggered it
-  }
-}
-
-export interface ExtSystem {
-  loader: ExtensionLoader;
-  bus: HookBus;
-  gate: ExtToolGate;
-  commands: ExtCommandTable;
-}
-
-/** Loader + bus + loop gate, wired to one registry. Null under --no-ext. */
-export function buildExtSystem(
-  cfg: ArnessConfig,
-  sessionId: string,
-  registry: ToolRegistry,
-): ExtSystem {
-  const bus = new HookBus();
-  const commands: ExtCommandTable = new Map();
-  const loader = new ExtensionLoader({
-    bundledDir: bundledExtensionsDir(cfg.cwd),
-    userDir: userExtensionsDir(cfg.configDir),
-    registry,
-    commands,
-    builtinCommands: SLASH_COMMANDS,
-    bus,
-    config: cfg,
-    sessionId,
-    log: (msg) => console.error(msg),
-  });
-  const gate: ExtToolGate = {
-    turnStart: (input) => bus.emit("turn_start", { input }),
-    turnEnd: (usage, totals) => bus.emit("turn_end", { usage, totals }),
-    checkTool: (name, args) => bus.checkTool(name, args),
-    noteTool: (name, ok, output) => bus.noteTool(name, ok, output),
-    noteStream: (delta) => bus.noteStream(delta.kind, delta.chars, delta.atMs),
-  };
-  return { loader, bus, gate, commands };
 }
 
 /**
@@ -360,6 +254,11 @@ export async function main(argv: string[]): Promise<number> {
 
   if (cli.printTheme) return printTheme(cfg);
 
+  // The cockpit and the index rebuild, ahead of any prompt handling: both are
+  // whole-process commands, not modes of a turn.
+  if (cli.reindex) return runReindex(cfg);
+  if (cli.gui) return runGui(cfg, cli);
+
   const prompt = cli.print ?? cli.positionals.join(" ").trim();
   // --tui, or the default when stdio is a TTY and no print prompt was given.
   // A piped stdin/stdout with --tui falls back to print mode.
@@ -397,101 +296,147 @@ async function printTheme(cfg: ArnessConfig): Promise<number> {
   return 0;
 }
 
+/**
+ * `--figure <name>` — the selector `PLAN.md:85` specced and never built.
+ *
+ * A figure is a Role promoted to a persistent identity, so it is a plain file
+ * in the config dir. Resolving it here (rather than inside the host) keeps the
+ * host free of figure concepts: it receives a name and a prompt suffix, and
+ * knows nothing about where they came from.
+ *
+ * An unknown name is an ERROR, never a silent fallback to the plain harness: a
+ * typo that quietly runs without its rules looks like the figure is broken.
+ */
+async function resolveFigure(
+  cfg: ArnessConfig,
+  cli: Cli,
+): Promise<string | null> {
+  if (cli.figure === undefined || cli.figure === "") return null;
+  const { loadFigure, figurePromptBlock } = await import("./gui/figures.ts");
+  const found = await loadFigure(cfg, cli.figure);
+  if (found === null) {
+    const { loadFigures } = await import("./gui/figures.ts");
+    const available = (await loadFigures(cfg)).map((f) => f.name);
+    console.error(
+      available.length === 0
+        ? `arness: unknown figure "${cli.figure}" (no figures defined; add one at ${cfg.configDir}/figures/<name>.md)`
+        : `arness: unknown figure "${cli.figure}" (defined: ${available.join(", ")})`,
+    );
+    return null;
+  }
+  figureSuffix = figurePromptBlock(found);
+  return found.name;
+}
+
+/** Set by `resolveFigure`; read by the caller that builds the host. Module
+ *  state rather than a parameter because only one front-end runs per process. */
+let figureSuffix = "";
+
+async function runReindex(cfg: ArnessConfig): Promise<number> {
+  const { reindexSessions } = await import("./gui/reindex.ts");
+  const result = await reindexSessions(cfg);
+  console.log(
+    `reindexed ${result.scanned} session(s): ${result.events} events, ${result.calls} provider calls, ${result.tools} tool results`,
+  );
+  if (result.skipped > 0)
+    console.log(`skipped ${result.skipped} empty or unreadable log(s)`);
+  console.log(`schema v${result.schemaVersion}`);
+  return 0;
+}
+
+async function runGui(cfg: ArnessConfig, cli: Cli): Promise<number> {
+  const { startGui } = await import("./gui/run.ts");
+  let port: number | undefined;
+  if (cli.port !== undefined) {
+    const parsed = Number(cli.port);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+      console.error("arness: --port must be 0-65535");
+      return 2;
+    }
+    port = parsed;
+  }
+  const handle = await startGui({
+    cfg,
+    ...(cli.figure !== undefined ? { figure: cli.figure } : {}),
+    noOpen: cli.noOpen,
+  // The desktop shell owns the window, so the page draws its title strip and
+  // window buttons. Nothing else sets this; a browser run must not claim it.
+  desktop: cli.desktop,
+    ...(port !== undefined ? { port } : {}),
+  });
+  // The URL carries the per-launch token in its FRAGMENT, which a browser never
+  // sends to the server and which therefore cannot land in an access log.
+  console.log(`arness cockpit: ${handle.openUrl}`);
+  console.log("loopback only · one session · ctrl-c to stop");
+  // Hold the process open: the server IS the process.
+  await new Promise<void>((resolve) => {
+    const stop = (): void => {
+      void handle.close().then(resolve);
+    };
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  });
+  return 0;
+}
+
+/**
+ * Ask on the terminal. Typed approval only: a rule that says `ask` means a
+ * human decided, and defaulting an unanswered prompt to "yes" would make the
+ * rule decorative.
+ */
+function confirmOnTty(
+  approval: { reason: string },
+  call: { name: string; args: string },
+): Promise<boolean> {
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  return new Promise<boolean>((resolve) => {
+    rl.question(
+      `arness: approve ${call.name}? (${approval.reason})\n  ${call.args.slice(0, 200)}\n[y/N] `,
+      (answer) => {
+        rl.close();
+        resolve(/^y(es)?$/i.test(answer.trim()));
+      },
+    );
+  });
+}
+
 async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
   const { startTui } = await import("./tui/tui.ts");
-  const limits = resolveLimits(cfg.model, cfg.modelLimits);
-  const session = await openSession({
-    dir: sessionDir(cfg.stateDir, cfg.cwd),
-    cwd: cfg.cwd,
+  const figure = await resolveFigure(cfg, cli);
+  // The assembly lives in core/session-host.ts; this function only decides that
+  // the TUI is the front-end and maps a host onto TuiDeps.
+  const host = await createSessionHost(cfg, {
+    noExt: cli.noExt,
+    confirm: confirmOnTty,
+    ...(figure === null ? {} : { figure, systemPromptSuffix: figureSuffix }),
   });
-  const registry = buildRegistry();
-  // Acquired inside the try: if a future edit lets startMcpServers throw after
-  // server 1 spawned, the finally still stops it instead of orphaning it.
-  let mcp: Awaited<ReturnType<typeof startMcpServers>> | undefined;
-  let lsp: Awaited<ReturnType<typeof startLspServers>> | undefined;
-  let search: Awaited<ReturnType<typeof startSearchCapability>> | undefined;
-  let agents: Awaited<ReturnType<typeof startAgentCapability>> | undefined;
-  let extForTui: ExtSystem | null | undefined;
-  let guard: TodoGuardManager | undefined;
-  // Core, not an extension, so it starts outside the try: the todo list is a
-  // session-level facility and a failing MCP server must not take it down.
-  const todo = startTodoCapability(session, registry);
-  // Skills and memory are loaded ONCE, here: the same frozen map feeds both the
-  // prompt and `/skill`, and memory's snapshot is frozen for the whole session.
-  const skillProblems: string[] = [];
-  const skills = await loadSkills(
-    cfg.skills.skillsDir,
-    cfg.cwd,
-    [],
-    skillProblems,
-  );
-  reportSkillProblems(skillProblems);
-  const memory = await startMemoryCapability(cfg.memory, registry, {
-    session,
-    dir: memoryDir(cfg),
-  });
-  const systemPrompt = await composeSystemPrompt(
-    cfg,
-    skills,
-    memory.snapshot(),
-  );
-  // Auto-learn is off by default: with review.everyTurns 0 and onSessionEnd
-  // false this manager never forks and never spends a token.
-  const review = startReviewCapability(cfg.review, {
-    session,
-    provider: createOpenAIProvider({
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-    }),
-    registry,
-    memory,
-    config: cfg,
-    systemPrompt,
-    ledgerPath: ledgerPath(cfg.stateDir),
-  });
+  const { session, registry, provider, systemPrompt, ext, review } = host;
+  // The TUI owns the `ask`: it is the only surface that can hide what is typed
+  // without fighting its own raw-mode input loop for stdin.
+  const connectFor =
+    (ask: Ask) =>
+    (args: string[]) =>
+      runConnect(args, { configDir: cfg.configDir, current: cfg, ask });
   try {
-    mcp = await startMcpServers(cfg.mcp, registry);
-    lsp = await startLspServers(cfg.lsp, registry);
-    search = await startSearchCapability(cfg.search, registry);
-    agents = await startAgentCapability(cfg.agents, registry, {
-      session,
-      provider: createOpenAIProvider({
-        baseUrl: cfg.baseUrl,
-        apiKey: cfg.apiKey,
-      }),
-      config: cfg,
-      cwd: cfg.cwd,
-      ledgerPath: ledgerPath(cfg.stateDir),
-      systemPrompt,
-    });
-    const ext = cli.noExt ? null : buildExtSystem(cfg, session.id, registry);
-    extForTui = ext;
-    if (ext) {
-      await ext.loader.load();
-      // Opt-in: false registers no tools and installs no hook.
-      guard = startTodoGuard(cfg.todo.guard, todo, registry, ext.bus);
-      await ext.bus.emit("session_start", {
-        sessionId: session.id,
-        cwd: cfg.cwd,
-      });
-    }
     return await startTui(
       {
         session,
-        provider: createOpenAIProvider({
-          baseUrl: cfg.baseUrl,
-          apiKey: cfg.apiKey,
-        }),
+        provider,
         registry,
+        // Extension diagnostics go to the TUI panel, not the chat transcript.
+        extLog: host.extLog,
+        // Which extensions actually loaded, so the panel can name them.
+        ...(host.extSummary ? { extSummary: host.extSummary } : {}),
         config: cfg,
         ledgerPath: ledgerPath(cfg.stateDir),
         systemPrompt,
-        contextWindow: limits.contextWindow,
+        contextWindow: host.contextWindow,
         themeMode: cfg.theme.mode,
-        readSkill: skillReader(skills),
-        memoryReport: () => memory.report(),
-        memoryTurn: () => memory.newTurn(),
+        readSkill: host.readSkill,
+        memoryReport: host.memoryReport,
+        memoryTurn: host.memoryTurn,
         learnRun: async () => formatReview(await review.run("manual")),
+        connectRun: connectFor,
         reviewTurn: async (ok: boolean) => {
           const outcome = await review.turnDone(ok);
           return outcome === null || outcome.status === "skipped"
@@ -504,22 +449,9 @@ async function runTui(cfg: ArnessConfig, cli: Cli): Promise<number> {
       { debug: cli.debug, verbose: cli.debug },
     );
   } finally {
-    // Before any capability is stopped: the review writes through the memory
-    // tools, which `memory.stop()` is about to unregister.
-    await noticeReview(() => review.sessionEnd());
-    if (extForTui !== undefined && extForTui !== null) {
-      await extForTui.bus.emit("session_end", {
-        sessionId: session.id,
-        reason: "exit",
-      });
-    }
-    if (agents !== undefined) await stopAgentCapability(agents);
-    if (search !== undefined) await stopSearchCapability(search);
-    if (lsp !== undefined) await stopLspServers(lsp);
-    if (mcp !== undefined) await stopMcpServers(mcp);
-    if (guard !== undefined) guard.stop();
-    todo.stop();
-    memory.stop();
+    // The host owns teardown order; `stop` is idempotent and runs the review
+    // before memory unregisters the tools the review writes through.
+    await host.stop("exit");
   }
 }
 
@@ -535,81 +467,21 @@ async function runPrint(
   prompt: string,
 ): Promise<number> {
   const limits = resolveLimits(cfg.model, cfg.modelLimits);
-  const session = await openSession({
-    dir: sessionDir(cfg.stateDir, cfg.cwd),
-    cwd: cfg.cwd,
+  const figure = await resolveFigure(cfg, cli);
+  // Print mode is one turn and exits, but it needs the same assembly as any
+  // other front-end: same registry, same frozen skills and memory, same prompt,
+  // same capabilities. `host.stop()` handles the teardown for both branches.
+  const host = await createSessionHost(cfg, {
+    noExt: cli.noExt,
+    ...(figure === null ? {} : { figure, systemPromptSuffix: figureSuffix }),
   });
-  const registry = buildRegistry();
-  // Print mode runs one turn then exits, so the manager is not tracked for
-  // cleanup the way the interactive path's capabilities are.
-  const todo = startTodoCapability(session, registry);
-  const skillProblems: string[] = [];
-  const skills = await loadSkills(
-    cfg.skills.skillsDir,
-    cfg.cwd,
-    [],
-    skillProblems,
-  );
-  reportSkillProblems(skillProblems);
-  const memory = await startMemoryCapability(cfg.memory, registry, {
-    session,
-    dir: memoryDir(cfg),
-  });
-  const systemPrompt = await composeSystemPrompt(
-    cfg,
-    skills,
-    memory.snapshot(),
-  );
-  // Print mode is one turn: the interactive cadence has nothing to count, so
-  // only the session-end trigger applies here. Off by default either way.
-  const mcp = await startMcpServers(cfg.mcp, registry);
-  const lsp = await startLspServers(cfg.lsp, registry);
-  const provider = createOpenAIProvider({
-    baseUrl: cfg.baseUrl,
-    apiKey: cfg.apiKey,
-  });
-  // Print mode is one turn: the interactive cadence has nothing to count, so
-  // only the session-end trigger applies here. Off by default either way.
-  const review = startReviewCapability(cfg.review, {
-    session,
-    provider,
-    registry,
-    memory,
-    config: cfg,
-    systemPrompt,
-    ledgerPath: ledgerPath(cfg.stateDir),
-  });
-  const search = await startSearchCapability(cfg.search, registry);
-  const agents = await startAgentCapability(cfg.agents, registry, {
-    session,
-    provider,
-    config: cfg,
-    cwd: cfg.cwd,
-    ledgerPath: ledgerPath(cfg.stateDir),
-    systemPrompt,
-  });
-  const ext = cli.noExt ? null : buildExtSystem(cfg, session.id, registry);
-  let guard: TodoGuardManager | undefined;
-  if (ext) {
-    await ext.loader.load();
-    // Opt-in: false registers no tools and installs no hook.
-    guard = startTodoGuard(cfg.todo.guard, todo, registry, ext.bus);
-    await ext.bus.emit("session_start", {
-      sessionId: session.id,
-      cwd: cfg.cwd,
-    });
-  }
+  const { session, registry, provider, systemPrompt, ext } = host;
   const tools = registry
     .specs()
     .map((t) => t.name)
     .join(", ");
 
   if (cli.dryRun) {
-    await stopAgentCapability(agents);
-    await stopSearchCapability(search);
-    await stopLspServers(lsp);
-    await stopMcpServers(mcp);
-    memory.stop();
     await session.appendEvent("user_message", { text: prompt });
     const { request, report } = buildRequest(
       session,
@@ -653,20 +525,16 @@ async function runPrint(
     console.log(
       `request      ${request.messages.length} messages, stream=${String(request.stream)}`,
     );
-    if (ext) {
-      await ext.bus.emit("session_end", {
-        sessionId: session.id,
-        reason: "dry-run",
-      });
-    }
-    if (guard !== undefined) guard.stop();
+    // "dry-run" also tells the host not to run the review's session-end pass: a
+    // dry run is defined as sending no request.
+    await host.stop("dry-run");
     return 0;
   }
 
   const controller = new AbortController();
   const onSigint = (): void => controller.abort();
   process.on("SIGINT", onSigint);
-  memory.newTurn(); // print mode is exactly one turn
+  host.memoryTurn(); // print mode is exactly one turn
 
   // stdout: answer text, coalesced to <=1 write / 16ms.
   const out = createCoalescer((text) => process.stdout.write(text), {
@@ -711,7 +579,10 @@ async function runPrint(
             pendingSeparator = streamed > 0;
             break;
           case "reasoning_delta":
-            status.push(
+            // `replace`, not `push`: this line is rewritten in place, and the
+            // coalescer appends by design. Pushing every delta concatenated the
+            // updates into one growing string behind the carriage return.
+            status.replace(
               `reasoning ${formatCount(streamed)} chars · ${((Date.now() - startedAt) / 1000).toFixed(1)}s`,
             );
             break;
@@ -735,20 +606,8 @@ async function runPrint(
       out.stop();
       status.stop();
       process.off("SIGINT", onSigint);
-      if (ext) {
-        await ext.bus.emit("session_end", {
-          sessionId: session.id,
-          reason: "exit",
-        });
-      }
-      await stopAgentCapability(agents);
-      await stopSearchCapability(search);
-      await stopLspServers(lsp);
-      await stopMcpServers(mcp);
-      if (guard !== undefined) guard.stop();
-      // Before memory.stop(): the review's only writable tool is memory's.
-      await noticeReview(() => review.sessionEnd());
-      memory.stop();
+      // The host owns capability teardown and the review/memory ordering.
+      await host.stop("exit");
     },
   );
 

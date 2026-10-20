@@ -12,8 +12,19 @@ import type { Usage } from "../providers/types.ts";
 export const CHARS_PER_TOKEN = 4;
 
 export function estimateTokens(text: string): number {
-  if (text.length === 0) return 0;
-  return Math.ceil(text.length / CHARS_PER_TOKEN);
+  return estimateChars(text.length);
+}
+
+/**
+ * The same estimator, for a length we already have instead of a string.
+ * RTK measures bytes and every cost line is in tokens, so compression needed a
+ * bridge between the two. ASCII bytes equal characters, making this exact for
+ * ASCII and slightly conservative (over) for multibyte text — the safe
+ * direction for a savings claim.
+ */
+export function estimateChars(chars: number): number {
+  if (!Number.isFinite(chars) || chars <= 0) return 0;
+  return Math.ceil(chars / CHARS_PER_TOKEN);
 }
 
 export function estimateMessage(msg: Msg): number {

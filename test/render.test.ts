@@ -92,3 +92,41 @@ test("the status line uses its own, slower interval", () => {
   timer.fn();
   assert.deepEqual(writes, ["status 1 + more"]);
 });
+
+test("replace overwrites the pending text; push appends", () => {
+  // The throttle exists for a token stream, where consecutive chunks are one run
+  // of text. A status bar is a whole region rewritten in place, so it must not
+  // go through the appending door: fifteen renders inside one 100ms window came
+  // out as a single 1187-character string that was fifteen bars long, which the
+  // screen then truncated into an unreadable smear.
+  const clock = fakeClock();
+  clock.coalescer.push("a");
+  clock.at(1);
+  clock.coalescer.replace("BAR-1");
+  clock.at(2);
+  clock.coalescer.replace("BAR-2");
+  clock.advance();
+  assert.deepEqual(clock.writes, ["BAR-2"], "only the last whole render survives");
+  // push still appends, so the text path is unchanged.
+  clock.at(16); // the last flush landed here
+  clock.coalescer.push("x");
+  clock.at(17);
+  clock.coalescer.push("y");
+  clock.advance();
+  assert.deepEqual(clock.writes, ["BAR-2", "xy"]);
+});
+
+test("replace honours the same interval as push", () => {
+  const clock = fakeClock();
+  clock.coalescer.replace("one");
+  assert.deepEqual(clock.writes, [], "nothing written at t=0");
+  assert.equal(clock.timers.length, 1, "one scheduled flush");
+  clock.advance();
+  assert.deepEqual(clock.writes, ["one"]);
+  clock.at(17);
+  clock.coalescer.replace("two");
+  assert.deepEqual(clock.writes, ["one"], "still inside the window");
+  clock.advance();
+  assert.deepEqual(clock.writes, ["one", "two"]);
+  assert.equal(clock.coalescer.pending(), 0);
+});

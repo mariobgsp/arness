@@ -9,6 +9,8 @@
 import { createHash } from "node:crypto";
 import { emitKeypressEvents } from "node:readline";
 
+import { basename } from "node:path";
+
 import {
   runTurn,
   type LoopDeps,
@@ -20,7 +22,6 @@ import {
   estimateTokens,
   formatCount,
   formatTotals,
-  formatTurnLine,
   percent,
   type SessionTotals,
   type TurnUsage,
@@ -34,8 +35,9 @@ import {
   type ExtCommandTable,
   type ParsedSlash,
 } from "../core/commands.ts";
-import { loadTheme, paint, type Theme, type ThemeMode } from "./theme.ts";
+import { loadTheme, paint, type Theme, type ThemeMode, type ThemeToken } from "./theme.ts";
 import { keyToAction, LineBuffer, type Keypress } from "./input.ts";
+import type { Ask } from "../core/connect.ts";
 import type { ArnessConfig } from "../core/config.ts";
 
 /* ------------------------------------------------------------------ */
@@ -119,6 +121,19 @@ export function attachRawMode(
 /* theme source/variant are verbatim. No Date.now anywhere near here.  */
 /* ------------------------------------------------------------------ */
 
+/** What the panel reports about the session, none of which is per-turn. */
+export interface SessionInfo {
+  /** Directory name: the panel's title and the compact line's tag. */
+  project: string;
+  /** Full path, so the bare name is never ambiguous. */
+  projectPath: string;
+  provider: string;
+  baseUrl: string;
+  /** `ExtensionLoader.load()`: names that loaded, and names that did not. */
+  extLoaded: string[];
+  extSkipped: { name: string; reason: string }[];
+}
+
 export interface StatusState {
   model: string | null;
   totals: SessionTotals;
@@ -133,6 +148,168 @@ export interface StatusState {
   reasoningChars: number;
   toolFragment: { name: string; bytes: number } | null;
   busy: boolean;
+  /**
+   * True between the first `text_delta` and the turn's end. `busy` covers both
+   * the wait for the first token and the stream that follows; the panel shows
+   * them differently, so they cannot be the same flag.
+   */
+  streaming: boolean;
+  /** Session facts for the panel. */
+  session: SessionInfo;
+}
+
+/**
+ * Column where typed text starts inside the input box: the indent, the left
+ * border, one inner space, then `> `. The box is drawn as `" " + "│" + " " +
+ * "> " + text`, so column 5 is the first character of the input.
+ */
+const INPUT_LEAD = 5;
+
+/** Session facts for the replay harness, which has no live session, provider or
+ *  extension set to report. */
+const NO_SESSION: SessionInfo = {
+  project: "—",
+  projectPath: "—",
+  provider: "—",
+  baseUrl: "",
+  extLoaded: [],
+  extSkipped: [],
+};
+
+/**
+ * What the model is doing right now.
+ *
+ * `busy` alone only says "not idle". The label and the tool name are what you
+ * actually read mid-turn, and they come free from state the region already
+ * tracks for the transcript.
+ */
+export function activity(s: StatusState): string {
+  if (!s.busy) return "idle";
+  if (s.toolFragment !== null) return `tool ${s.toolFragment.name}`;
+  if (s.reasoningChars > 0) return "reasoning";
+  if (s.streaming) return "streaming";
+  return "working…";
+}
+
+/**
+ * Cache hit rate as a percentage.
+ *
+ * The denominator is the one `tokens.ts` already reports through `percent()`:
+ * `formatInline` and `formatTotals` both print `cache N%` from
+ * `cachedRead / input`, and the panel must not disagree with the optimizer line
+ * beside it. `null` until the first provider usage lands — `percent()` answers
+ * `0` for a zero denominator, and "no numbers yet" is a different claim from a
+ * real 0% cache rate.
+ */
+export function cacheHitRate(s: StatusState): number | null {
+  if (s.totals.input <= 0) return null;
+  return percent(s.totals.cachedRead, s.totals.input);
+}
+
+/** Rendering options for {@link renderPanel}. */
+export interface PanelView {
+  /** Boxed layout instead of the single compact row. Bound to Ctrl+T. */
+  detailed: boolean;
+  columns: number;
+  /** Omitted by tests, which assert on plain text. */
+  theme?: Theme;
+}
+
+/**
+ * One rounded enclosure, sized to the terminal.
+ *
+ * `composeRegion` caps every row at `columns - 1`, and a clipped box loses its
+ * right border, so the width is chosen here rather than trimmed later. Each row
+ * is padded to `cap` *before* it is painted: padding a painted string would
+ * count escape bytes as columns and leave every row a different width.
+ */
+function enclosure(
+  rows: { text: string; token: ThemeToken }[],
+  title: string | null,
+  view: PanelView,
+): string[] {
+  const p = (token: ThemeToken, text: string): string =>
+    view.theme === undefined ? text : paint(view.theme, token, text);
+  const w = Math.max(12, view.columns - 4);
+  const cap = w - 2;
+  const head = oneLine(title ?? "", Math.max(0, cap - 4));
+  const top =
+    head === ""
+      ? "╭" + "─".repeat(w) + "╮"
+      : "╭─ " + head + " " + "─".repeat(Math.max(0, w - head.length - 3)) + "╮";
+  return [
+    p("border", top),
+    ...rows.map((r) => p("border", "│") + " " + p(r.token, r.text.padEnd(cap, " ")) + " " + p("border", "│")),
+    p("border", "╰" + "─".repeat(w) + "╯"),
+  ];
+}
+
+/**
+ * The detail panel drawn under the input box.
+ *
+ * Compact is one row, so the chat keeps the scrollback; Ctrl+T swaps in the
+ * boxed layout, which spends rows to put every figure on its own line. Both
+ * carry the same facts — activity, model, cache, speed, project, extensions —
+ * so the toggle re-arranges the panel, it never hides part of it.
+ */
+export function renderPanel(s: StatusState, view: PanelView): string[] {
+  const p = (token: ThemeToken, text: string): string =>
+    view.theme === undefined ? text : paint(view.theme, token, text);
+  const hit = cacheHitRate(s);
+  const model = s.model ?? "—";
+  const rate =
+    s.lastUsage?.tokPerSec === null || s.lastUsage?.tokPerSec === undefined
+      ? "— tok/s"
+      : `${s.lastUsage.tokPerSec.toFixed(1)} tok/s`;
+  const ttft =
+    s.lastUsage?.ttftMs === null || s.lastUsage?.ttftMs === undefined
+      ? "ttft —"
+      : `ttft ${(s.lastUsage.ttftMs / 1000).toFixed(1)}s`;
+  const cache = hit === null ? "CH —" : `CH${hit}%`;
+  const act = activity(s);
+  const extCount = s.session.extLoaded.length;
+
+  if (!view.detailed) {
+    return [
+      ` ${p(s.busy ? "accent" : "muted", s.busy ? "●" : "○")} ${p("fg", act)}` +
+        ` · ${p("fg", model)}` +
+        ` · ${p("accent", rate)}` +
+        ` · ${p("fg", cache)}` +
+        ` · ${p("muted", s.session.project)}` +
+        ` · ${p("muted", `ext ${extCount}`)}`,
+    ];
+  }
+
+  const toks =
+    `${formatCount(s.totals.input)} in` +
+    `/${formatCount(s.totals.output)} out` +
+    `/${formatCount(s.totals.cachedRead)} cached`;
+  const ctx =
+    s.totals.input > 0
+      ? `ctx ${percent(s.totals.input, s.contextWindow)}%`
+      : `ctx ~${formatCount(s.estInput)}`;
+  // Left-aligned label column. The reference footer reads as a table rather
+  // than a sentence, so every value starts at the same column and the eye can
+  // drop straight to the figure it wants.
+  const skipped =
+    s.session.extSkipped.length > 0 ? `  (${s.session.extSkipped.length} skipped)` : "";
+  const extText = extCount === 0 ? "none" : `${s.session.extLoaded.join(", ")}${skipped}`;
+  const cacheText =
+    hit === null
+      ? "—"
+      : `${cache} · ${formatCount(s.totals.cachedRead)} read · ${formatCount(s.totals.cacheWrite)} write`;
+  const L = (label: string): string => `${label.padEnd(7)}`;
+  const rows: { text: string; token: ThemeToken }[] = [
+    { text: `${s.busy ? "●" : "○"} ${act}`, token: s.busy ? "accent" : "muted" },
+    { text: `${L("model")}${model}  ${s.session.provider}`, token: "fg" },
+    { text: `${L("speed")}${rate} ${ttft}`, token: "fg" },
+    { text: `${L("cache")}${cacheText}`, token: "fg" },
+    { text: `${L("tokens")}${s.totals.turns}t ${toks} · ${ctx}`, token: "fg" },
+    { text: `${L("ext")}${extText}`, token: "fg" },
+    { text: `${L("path")}${s.session.projectPath}`, token: "muted" },
+  ];
+  if (s.lastInline !== null) rows.push({ text: s.lastInline, token: "muted" });
+  return enclosure(rows, s.session.project, view).map((l) => " " + l);
 }
 
 export function renderStatus(s: StatusState): string {
@@ -186,6 +363,13 @@ export interface EventContext {
   debug: boolean;
   verbose: boolean;
   theme: Theme;
+  /**
+   * True when the last transcript write did not end in a newline, so the next
+   * one has to open its own line. Streaming text has no trailing newline until
+   * the turn ends, and the collapsed tool one-liner used to land on the same row
+   * as the tail of the answer (`...body text to stream.● read({...})`).
+   */
+  openLine: boolean;
 }
 
 function shortHash(text: string): string {
@@ -193,9 +377,78 @@ function shortHash(text: string): string {
 }
 
 /** First line of args, capped: the collapsed tool one-liner. */
+/** SGR only: the region never emits other escapes inside a line. Sticky, so the
+ *  match is anchored at the cursor: a plain `/` would search the whole rest of
+ *  the string and happily match a reset far ahead, which turns a 200-character
+ *  line into zero counted columns. */
+const SGR = /\x1b\[[0-9;]*m/y;
+
+/** Columns the terminal actually spends on `s`, ignoring colour codes. */
+function visibleWidth(s: string): number {
+  return s.replace(/\x1b\[[0-9;]*m/g, "").length;
+}
+
+/**
+ * First line of `text`, cut to `width` *visible* columns.
+ *
+ * This is the one place that decides how wide a region row may be, so it has to
+ * measure what the terminal measures. A plain `length` counts the bytes of a
+ * colour sequence, which cut a painted panel at a fraction of its real width and
+ * left the row ending mid-escape — muted text bleeding into the next line, or a
+ * box whose right border never arrived. Escapes are copied through untouched
+ * and never counted.
+ */
 function oneLine(text: string, width = 80): string {
   const first = text.split("\n")[0] ?? "";
-  return first.length > width ? `${first.slice(0, width - 1)}…` : first;
+  if (visibleWidth(first) <= width) return first;
+  let out = "";
+  let vis = 0;
+  let i = 0;
+  // One column is spent on the ellipsis, matching the old slice-based cut.
+  while (i < first.length && vis < width - 1) {
+    SGR.lastIndex = i;
+    const esc = SGR.exec(first);
+    if (esc !== null) {
+      out += esc[0];
+      i += esc[0].length;
+      continue;
+    }
+    out += first[i]!;
+    vis++;
+    i++;
+  }
+  // A cut line drops whatever closing sequence was still ahead of the cut.
+  return `${out}…${out.includes("\x1b[") ? "\x1b[0m" : ""}`;
+}
+
+/**
+ * The region drawing, extracted so it can be tested without a PTY.
+ *
+ * `drawRegion` used to be a closure inside `startTui` reaching for `stderr`, so
+ * the one piece of code that has to agree with the terminal's line rules had no
+ * test at all. Everything it depends on is passed in.
+ *
+ * Two invariants, both learned from a real terminal:
+ *
+ *   1. Lines are joined with CRLF. A bare LF is a line feed: it moves down a row
+ *      but leaves the column alone, so every line after the first would be
+ *      written starting at the end of the previous one.
+ *   2. Lines are capped to `columns - 1`, so no drawn line can fill its row and
+ *      wrap onto another. `eraseRegion` steps up exactly one row per drawn line;
+ *      if a line wrapped, that count would be wrong and the erase would reach
+ *      up into the chat. The status bar is routinely wider than the screen, so
+ *      this is the common case, not an edge case.
+ *
+ * Returns the exact bytes to write, so a caller cannot reintroduce either bug by
+ * joining the parts itself.
+ */
+export function composeRegion(lines: string[], columns: number): {
+  text: string;
+  rows: number;
+} {
+  const width = Math.max(2, columns);
+  const rows = lines.map((l) => oneLine(l, width - 1));
+  return { text: rows.join("\r\n"), rows: rows.length };
 }
 
 /** Display-only truncation of tool output. The optimizer's own compression is
@@ -206,6 +459,33 @@ function oneLine(text: string, width = 80): string {
  * result cannot flood scrollback. Nothing here is lost: it is complete in the
  * session log, and --debug/verbose prints it whole. 10 lines / 800 chars.
  */
+/**
+ * The exact bytes that erase a region of `drawnRows` rows.
+ *
+ * Pure, and exported, because this arithmetic is the one thing in the TUI that
+ * cannot be checked by looking at the result: getting it wrong does not throw,
+ * it leaves a stray border on screen or eats the line above. Three facts have
+ * to hold at once, and each was a real bug:
+ *
+ *   1. The cursor is parked on the input row, so the region's last row is
+ *      *below* it. Rows below the cursor are unreachable by walking up, so the
+ *      walk has to start at the bottom edge.
+ *   2. That bottom row has to be cleared on arrival. Walking up only clears
+ *      the rows it leaves, so clearing afterwards strands the bottom border.
+ *   3. Exactly `drawnRows` rows are cleared — no more, or the transcript above
+ *      goes with them.
+ *
+ * Returns "" for an empty region, which is the one case with nothing to undo.
+ */
+export function eraseEscapes(drawnRows: number, cursorRowsBelow: number): string {
+if (drawnRows <= 0) return "";
+let esc = "";
+for (let i = 0; i < cursorRowsBelow; i++) esc += "\x1b[1B";
+esc += "\r\x1b[2K";
+for (let i = 0; i < drawnRows - 1; i++) esc += "\x1b[1A\r\x1b[2K";
+return esc;
+}
+
 function truncateOutput(output: string, maxLines = 10, maxChars = 800): string {
   const lines = output.split("\n");
   const head = lines.slice(0, maxLines).join("\n");
@@ -221,15 +501,27 @@ export function handleLoopEvent(
   ctx: EventContext,
 ): void {
   const st = ctx.status;
+  // A complete line, but never glued to the end of streamed text: the answer
+  // streams without a trailing newline until the turn ends.
+  const line = (text: string): void => {
+    if (ctx.openLine) sink.line(`\n${text}`);
+    else sink.line(text);
+    ctx.openLine = false;
+  };
   switch (event.type) {
     case "turn_start":
-      sink.line(`> ${event.input}`);
+      line(`> ${event.input}`);
       st.reasoningChars = 0;
       st.toolFragment = null;
       st.busy = true;
+      st.streaming = false;
       return;
     case "text_delta":
       sink.text(event.delta.text);
+      // Text has arrived, so the turn is past the wait: the panel says
+      // "streaming" rather than the "working…" it showed until now.
+      st.streaming = true;
+      if (!event.delta.text.endsWith("\n")) ctx.openLine = true;
       return;
     case "reasoning_delta":
       // Status only, never the transcript.
@@ -247,7 +539,7 @@ export function handleLoopEvent(
     }
     case "tool_call": {
       const args = event.call.args;
-      sink.line(
+      line(
         paint(
           ctx.theme,
           "muted",
@@ -261,8 +553,8 @@ export function handleLoopEvent(
       const mark = event.ok ? "✓" : "✗";
       const token = event.ok ? "success" : "error";
       const body = ctx.verbose ? event.output : truncateOutput(event.output);
-      sink.line(paint(ctx.theme, token, `${mark} ${event.name}`));
-      if (body !== "") sink.line(body);
+      line(paint(ctx.theme, token, `${mark} ${event.name}`));
+      if (body !== "") line(body);
       return;
     }
     case "usage":
@@ -271,22 +563,24 @@ export function handleLoopEvent(
       // Last-chunk echo, display only: never a cache key, never routing.
       if (event.usage.model !== "") st.model = event.usage.model;
       if (event.ledger) st.lastInline = formatInline(event.ledger);
-      if (event.ledger) sink.line(formatInline(event.ledger));
-      sink.line(formatTurnLine(event.usage));
+      // Token telemetry stays on the status bar, never in the transcript.
+      // `usage` fires more than once per turn (per streamed chunk on some
+      // providers), so echoing it wrote two lines between the question and the
+      // answer, and the chat read as a log dump instead of a conversation.
       return;
     case "notice":
       // Transcript, with the token counts attached verbatim.
-      sink.line(`! ${event.message}`);
+      line(`! ${event.message}`);
       return;
     case "optimized":
-      if (ctx.debug) sink.line(`…optimized ${event.report.stablePrefixHash}`);
+      if (ctx.debug) line(`…optimized ${event.report.stablePrefixHash}`);
       return;
     case "aborted":
-      sink.line(`! aborted (${event.reason})`);
+      line(`! aborted (${event.reason})`);
       st.busy = false;
       return;
     case "error":
-      sink.line(`! error: ${event.message}`);
+      line(`! error: ${event.message}`);
       st.busy = false;
       return;
     default: {
@@ -325,6 +619,10 @@ export interface TuiDeps {
   memoryReport?: () => string;
   /** `/learn`: run a review now and return its report. */
   learnRun?: () => Promise<string>;
+  /** `/connect`: the connect flow, wired by the caller because it needs the
+   *  config dir. It is handed a TUI-native `ask`, so a masked key is never
+   *  echoed and no readline competes with this loop for stdin. */
+  connectRun?: (ask: Ask) => (args: string[]) => Promise<string>;
   /** After every completed turn: the review capability's cadence hook. Returns
    *  the one line to show when a review ran ("" when none did). */
   reviewTurn?: (ok: boolean) => Promise<string>;
@@ -339,6 +637,18 @@ export interface TuiDeps {
    * no turn hooks, no stream hooks, no vetoes. Same field print mode passes.
    */
   ext?: LoopDeps["ext"];
+  /** Extension diagnostics. The TUI reassigns `.write` to its panel so a log
+   *  line never lands in the chat. */
+  extLog?: { write: (msg: string) => void };
+  /**
+   * `ExtensionLoader.load()`: which extensions loaded, and which were skipped.
+   * The panel names them so "working" means loaded, not merely present on disk.
+   * Absent under `--no-ext`.
+   */
+  extSummary?: {
+    loaded: string[];
+    skipped: { name: string; reason: string }[];
+  };
 }
 
 export async function startTui(
@@ -373,8 +683,19 @@ export async function startTui(
     cachedRead: 0,
     cacheWrite: 0,
   };
+  const sessionInfo: SessionInfo = {
+    project: basename(deps.config.cwd) || deps.config.cwd,
+    projectPath: deps.config.cwd,
+    provider: deps.config.provider,
+    baseUrl: deps.config.baseUrl,
+    extLoaded: deps.extSummary?.loaded ?? [],
+    extSkipped: deps.extSummary?.skipped ?? [],
+  };
   const status: StatusState = {
-    model: null,
+    // Seeded from config rather than left null until the first provider chunk:
+    // the panel is meant to name the model that is answering before the first
+    // answer arrives, not after it.
+    model: deps.config.model,
     totals,
     lastUsage: null,
     lastInline: null,
@@ -385,19 +706,109 @@ export async function startTui(
     reasoningChars: 0,
     toolFragment: null,
     busy: false,
+    streaming: false,
+    session: sessionInfo,
   };
 
-  // Regions: transcript appends to stdout (16ms), status rewrites stderr
-  // (100ms). Do not invent a second throttle.
-  const out: Coalescer = createCoalescer((t) => stdout.write(t), {
+  // The screen is two sections. The chat is the transcript: it scrolls up and
+  // stays in scrollback. The bottom region is one block — the status line, the
+  // extension log lines, then the input prompt — erased and rewritten as a
+  // unit, so a status update can never land inside the chat and the chat never
+  // keeps a stale copy of the region.
+  //
+  // One writer owns the cursor, because the two arrive on two streams. The bar
+  // used to be erased in place, a line at a time, at whatever line the cursor
+  // had reached, so extension logs and streamed text landed on the bar's line
+  // and every redraw appended to the overflow instead of replacing it.
+  let atLineStart = true;
+  /** Extension log lines the region keeps; older ones scroll off. */
+  const PANEL_LOG_LINES = 3;
+  const panelLogs: string[] = [];
+  let inputBox: string[] = [];
+  /** Column the caret belongs at inside the input box. */
+  let caretCol = INPUT_LEAD;
+  /** Ctrl+T swaps the compact panel row for the boxed one. */
+  let detailed = false;
+  /**
+   * Region rows sitting *below* the parked cursor. Zero when the cursor ends on
+   * the region's last row, which is where `eraseRegion` originally assumed it
+   * always was. The input box parks the cursor on its own text row with the
+   * detail panel beneath, so the erase has to know how far up to walk from
+   * there or it climbs past the region and eats the banner above it.
+   */
+  let cursorRowsBelow = 0;
+  /** What is on screen right now, so the erase knows how far to walk up. */
+  let drawn: string[] = [];
+
+
+/** `eraseRegion`: the region owns the rows it drew, and only those. */
+  const eraseRegion = (): void => {
+    if (drawn.length === 0) return;
+    const esc = eraseEscapes(drawn.length, cursorRowsBelow);
+    if (esc !== "") stderr.write(esc);
+    drawn = [];
+  };
+  const drawRegion = (): void => {
+    // One case where there is nothing below the cursor to hold a region, so the
+    // update waits instead of gluing onto the chat: mid-line, while a token is
+    // streaming. That guard is what keeps a status update out of the middle of
+    // the answer.
+    //
+    // Mid-turn used to bail as well, which froze the whole telemetry line at
+    // `0t 0 in/0 out` for the entire turn and then corrected it once the turn
+    // ended — the one moment the numbers are least useful. Between deltas the
+    // cursor sits at the start of a line, so the region can be redrawn safely
+    // while a turn is in flight.
+    if (!stderr.isTTY || !atLineStart) return;
+    eraseRegion();
+    const width = stderr.columns || 80;
+    const panel = renderPanel(status, { detailed, columns: width, theme });
+    // Chat above, then the input box, then the panel. The panel sits *under* the
+    // input so the line being typed on is never buried under telemetry, and the
+    // cursor is parked back on the input row after the write.
+    const lines = [...panelLogs, ...inputBox, ...panel];
+    if (lines.length === 0) return;
+    // composeRegion owns the two wrapping rules; see its doc comment. `drawn`
+    // stays a row count because every emitted line is one screen row.
+    const region = composeRegion(lines, width);
+    drawn = new Array(region.rows).fill("");
+    stderr.write(region.text);
+    // composeRegion leaves the cursor at the end of the LAST row, which is now
+    // the panel's bottom border rather than the input. Step back up past the
+    // panel and the input box's own bottom border, then right to the caret.
+    // Without this every keystroke lands at the end of the panel row instead of
+    // in the input.
+    if (inputBox.length === 0) {
+      cursorRowsBelow = 0;
+      return;
+    }
+    cursorRowsBelow = panel.length + 1;
+    stderr.write(`\x1b[${panel.length + 1}A\r\x1b[${caretCol}C`);
+  };
+  /** Extension diagnostics belong to the region, not to the chat. */
+  const panelLog = (msg: string): void => {
+    panelLogs.push(msg);
+    while (panelLogs.length > PANEL_LOG_LINES) panelLogs.shift();
+    drawRegion();
+  };
+
+  // Regions: transcript appends to stdout (16ms), the bottom region redraws on
+  // stderr (100ms). Do not invent a second throttle.
+  const out: Coalescer = createCoalescer((t) => {
+    eraseRegion();
+    stdout.write(t);
+    atLineStart = t.endsWith("\n");
+    drawRegion();
+  }, {
     minIntervalMs: 16,
   });
-  const statusLine: Coalescer = createCoalescer(
-    (t) => {
-      if (stderr.isTTY) stderr.write(`\r\x1b[2K${t}`);
-    },
-    { minIntervalMs: 100 },
-  );
+  // The panel is derived from `status` at paint time, so this coalescer only has
+  // to signal that something changed; the payload is ignored. Width and the
+  // detailed flag are read fresh on every draw, which is what makes Ctrl+T and
+  // SIGWINCH correct without either pushing a new render by hand.
+  const statusLine: Coalescer = createCoalescer(() => {
+    drawRegion();
+  }, { minIntervalMs: 100 });
   const sink: TranscriptSink = {
     text: (chunk) => out.push(chunk),
     line: (text) => out.push(`${text}\n`),
@@ -407,10 +818,22 @@ export async function startTui(
     debug: opts.debug ?? false,
     verbose: opts.verbose ?? false,
     theme,
+    openLine: false,
   };
   const pushStatus = (): void => {
-    statusLine.push(renderStatus(status));
+    // `replace`, not `push`. The coalescer appends, because a token stream is a
+    // run of text that belongs together; a status bar is a whole region that is
+    // rewritten. Pushing every update concatenated them: fifteen updates inside
+    // one 100ms window produced a single 1187-character "bar" that was fifteen
+    // bars long, which is why the line looked like it had a stale tail glued to
+    // it. The throttle is unchanged — only the pending text is overwritten.
+    statusLine.replace("");
   };
+
+  // Extension diagnostics belong to the panel. The session host is built before
+  // this screen exists, so it hands over a writable holder rather than a
+  // callback; taking it over here is what keeps token-rate out of the chat.
+  if (deps.extLog) deps.extLog.write = panelLog;
 
   const restoreRaw = attachRawMode(stdin);
   emitKeypressEvents(process.stdin);
@@ -422,12 +845,55 @@ export async function startTui(
   let lastCtrlC = -Infinity;
   let controller: AbortController | null = null;
 
+  /** Clear the inline prompt so the transcript can own the line. The preview
+   *  drawn by redraw() never ends in a newline, and `turn_start` writes the
+   *  same prompt again, so without this the two shared one line: every turn
+   *  began with the prompt typed twice. */
+  const clearPromptLine = (): void => {
+    inputBox = [];
+    drawRegion();
+  };
+
   const redraw = (): void => {
     if (!stdout.isTTY) return;
-    stdout.write(`\r\x1b[2K> ${line.value}`);
-    const back = line.value.length - line.cursor;
-    if (back > 0) stdout.write(`\x1b[${back}D`);
+    // While a question is pending the input line IS the question, so the
+    // prompt and the answer share one row.
+    const buf = askState !== null ? askState.buf : line;
+    const shown =
+      askState !== null && askState.mask
+        ? "•".repeat(buf.value.length)
+        : buf.value;
+    inputBox = enclosure(
+      [{ text: `> ${shown}`, token: askState !== null ? "accent" : "fg" }],
+      null,
+      { detailed, columns: stderr.columns || 80, theme },
+    ).map((l) => " " + l);
+    caretCol = INPUT_LEAD + buf.cursor;
+    drawRegion();
   };
+
+  // A command may need an answer mid-turn (`/connect` asks for a key). The
+  // loop never stops: keys route to the pending question's own buffer, and a
+  // masked question renders one dot per character, so the typed key cannot
+  // reach the screen, the transcript, or the scrollback.
+  let askState: {
+    question: string;
+    mask: boolean;
+    buf: LineBuffer;
+    resolve: (value: string) => void;
+  } | null = null;
+
+  const ask: Ask = (question, opts) =>
+    new Promise<string>((resolve) => {
+      askState = {
+        question,
+        mask: opts?.mask === true,
+        buf: new LineBuffer(),
+        resolve,
+      };
+      sink.line(question);
+      redraw();
+    });
 
   const emit = (event: LoopEvent): void => {
     handleLoopEvent(event, sink, ectx);
@@ -493,6 +959,27 @@ export async function startTui(
       }
       return;
     }
+    // A pending question takes the keyboard before anything else: while it is
+    // open, the prompt's buffer is the only thing a key can reach.
+    if (askState !== null) {
+      const pending = askState;
+      if (action.kind === "submit") {
+        askState = null;
+        const value = pending.buf.commit();
+        redraw();
+        pending.resolve(value);
+        return;
+      }
+      if (action.kind === "abort" || action.kind === "eof") {
+        askState = null;
+        redraw();
+        pending.resolve("");
+        return;
+      }
+      pending.buf.apply(action);
+      redraw();
+      return;
+    }
     if (status.busy) {
       // Queue-while-busy is out: only abort reaches an in-flight turn. Anything
       // else used to vanish silently mid-turn; say so once instead of eating it.
@@ -520,6 +1007,12 @@ export async function startTui(
         sink.line("\n\n");
         redraw();
         return;
+      case "togglePanel":
+        // The layout flag is read at paint time, so the redraw is all it takes;
+        // eraseRegion still walks up the old row count and clears it first.
+        detailed = !detailed;
+        redraw();
+        return;
       case "submit": {
         const decision = line.submitOrNewline();
         if (decision === "newline") {
@@ -533,6 +1026,7 @@ export async function startTui(
           redraw();
           return;
         }
+        clearPromptLine();
         const slash: ParsedSlash | CommandError | null = (() => {
           try {
             return parseSlash(prompt.trimStart());
@@ -564,6 +1058,9 @@ export async function startTui(
                   ? { memoryReport: deps.memoryReport }
                   : {}),
                 ...(deps.learnRun ? { learnRun: deps.learnRun } : {}),
+                ...(deps.connectRun
+                  ? { connectRun: deps.connectRun(ask) }
+                  : {}),
               },
               deps.extCommands,
             );
@@ -622,7 +1119,7 @@ export async function startTui(
     // Without this nothing ever flows: emitKeypressEvents does not resume a
     // paused stream, so the TUI would print its banner and go deaf.
     stdin.resume();
-    statusLine.push(renderStatus(status));
+    statusLine.push("");
     await new Promise<void>((resolve) => {
       const tick = (): void => {
         if (quit) {
@@ -637,7 +1134,7 @@ export async function startTui(
   } finally {
     out.stop();
     statusLine.stop();
-    if (stderr.isTTY) stderr.write("\r\x1b[2K");
+    eraseRegion();
     stdin.off("keypress", onKeypress);
     stdin.pause();
     restoreRaw();
@@ -671,6 +1168,8 @@ export async function replayFixture(
     reasoningChars: 0,
     toolFragment: null,
     busy: false,
+    streaming: false,
+    session: NO_SESSION,
   };
   let transcript = "";
   const sink: TranscriptSink = {
@@ -686,6 +1185,7 @@ export async function replayFixture(
     debug: opts.debug ?? false,
     verbose: opts.verbose ?? false,
     theme: loaded.theme,
+    openLine: false,
   };
   for (const l of lines) {
     if (l.trim() === "") continue;

@@ -61,8 +61,15 @@ May import: `loop.ts` (LoopEvent type + runTurn only), `render.ts` (coalescers),
 `theme.ts`, config reads.
 
 Must NOT know: `providers/*` internals, `optimizer/index.ts` stages, `rtk.ts`,
-`context.ts`, `ext/*` internals, the session write path. Removing `src/ext/` must
-still typecheck and run (`--tui --no-ext`).
+`context.ts`, `ext/*` internals, the session write path. `--no-ext` must still
+run with every extension absent: that flag, not directory removal, is the
+invariant, and it is the one `test/ext/isolation.test.ts` enforces.
+
+Note: deleting the `src/ext/` **directory** does not typecheck, and never did.
+`main.ts` (and now `core/session-host.ts`) statically import `ext/hooks.ts`,
+`ext/loader.ts` and `ext/types.ts`, and `tsconfig.json` includes
+`extensions/**`. Four `src/` errors, identical before and after the host
+refactor — a pre-existing gap in this paragraph, not a refactor regression.
 
 ## Keys (fixed, no rebind file)
 

@@ -15,7 +15,11 @@
 import { createHash } from "node:crypto";
 
 import { materialize, type Msg } from "../core/context.ts";
-import { estimateMessages, estimateTools } from "../core/tokens.ts";
+import {
+  estimateChars,
+  estimateMessages,
+  estimateTools,
+} from "../core/tokens.ts";
 import type { Session } from "../core/session.ts";
 import type { ProviderRequest, ToolSpec } from "../providers/types.ts";
 import { compressToolResult } from "./rtk.ts";
@@ -74,6 +78,16 @@ export interface RequestReport {
     failOpen: number;
     bytesBefore: number;
     bytesAfter: number;
+    /** How many times each filter fired, by name. Previously computed and
+     *  dropped: `RtkResult.filters` never reached disk, so "why was this output
+     *  shortened" had no answer. */
+    filterHits: Record<string, number>;
+    /** Which filters fired at least once, in application order. */
+    filters: string[];
+    /** Bytes of tool output removed, expressed in TOKENS via the one estimator.
+     *  Compression was reported in bytes while every cost line is in tokens, so
+     *  the two could not be read against each other. */
+    savedTokens: number;
   };
   /** sha256 of the system content — the cacheable head. It must not change within
    *  a branch: if it does, every cached token behind it is invalidated. */
@@ -194,7 +208,15 @@ export function buildRequest(
     stages.push(stage("prefixOrder", before, sizeOf(msgs), ordered.changed));
   }
 
-  const rtk = { changed: 0, failOpen: 0, bytesBefore: 0, bytesAfter: 0 };
+  const rtk = {
+    changed: 0,
+    failOpen: 0,
+    bytesBefore: 0,
+    bytesAfter: 0,
+    filterHits: {} as Record<string, number>,
+    filters: [] as string[],
+    savedTokens: 0,
+  };
   {
     const before = sizeOf(msgs);
     if (opts.rtk === false) {
@@ -209,12 +231,22 @@ export function buildRequest(
           rtk.changed += 1;
           rtk.bytesAfter += result.bytesAfter;
           touched = true;
+          for (const name of result.filters) {
+            rtk.filterHits[name] = (rtk.filterHits[name] ?? 0) + 1;
+            if (!rtk.filters.includes(name)) rtk.filters.push(name);
+          }
           return { ...m, content: result.text };
         }
         rtk.failOpen += 1;
         rtk.bytesAfter += result.bytesBefore;
         return m;
       });
+      // Compression in tokens, via the ONE estimator. A bytes-only figure cannot
+      // be read against a cost line, which is what made compression invisible.
+      rtk.savedTokens = Math.max(
+        0,
+        estimateChars(rtk.bytesBefore) - estimateChars(rtk.bytesAfter),
+      );
       const saved = rtk.bytesBefore - rtk.bytesAfter;
       stages.push(
         stage(

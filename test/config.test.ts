@@ -13,7 +13,7 @@ async function tempDirs(): Promise<{ configDir: string; stateDir: string }> {
 test("defaults when the config file is missing", async () => {
   const dirs = await tempDirs();
   const cfg = await loadConfig({ env: {}, cwd: "/work", dirs });
-  assert.equal(cfg.model, "deepseek/deepseek-v4-flash");
+  assert.equal(cfg.model, "deepseek-v4-flash");
   assert.equal(cfg.provider, "openai");
   assert.equal(cfg.baseUrl, "http://127.0.0.1:20128/v1");
   assert.equal(cfg.maxTokens, null);
@@ -61,6 +61,24 @@ test("env override wins over the file", async () => {
   assert.equal(cfg.model, "from/env");
   assert.equal(cfg.baseUrl, "http://env/v1");
   assert.equal(cfg.maxTokens, 777);
+});
+
+test("projectAgents is off by default and one env var turns it on", async () => {
+  const dirs = await tempDirs();
+  const off = await loadConfig({ env: {}, cwd: "/work", dirs });
+  assert.equal(off.projectAgents, false, "one instructions file is the default");
+  const on = await loadConfig({
+    env: { ARNESS_PROJECT_AGENTS: "1" },
+    cwd: "/work",
+    dirs,
+  });
+  assert.equal(on.projectAgents, true);
+  const notOne = await loadConfig({
+    env: { ARNESS_PROJECT_AGENTS: "0" },
+    cwd: "/work",
+    dirs,
+  });
+  assert.equal(notOne.projectAgents, false);
 });
 
 test("malformed JSON is a one-line ConfigError, not a silent default", async () => {
