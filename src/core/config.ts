@@ -10,6 +10,7 @@ import { homedir, platform } from "node:os";
 import { join } from "node:path";
 
 import { readApiKey } from "./auth.ts";
+import { isRecord } from "./guards.ts";
 
 export interface ModelLimits {
   contextWindow: number;
@@ -274,10 +275,6 @@ export function defaultDirs(
 
 export function configPath(configDir: string): string {
   return join(configDir, "arness.json");
-}
-
-function isRecord(x: unknown): x is Record<string, unknown> {
-  return typeof x === "object" && x !== null && !Array.isArray(x);
 }
 
 /** Merge a parsed file over defaults. Unknown keys are ignored on purpose:

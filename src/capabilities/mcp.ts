@@ -17,6 +17,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 
 import type { McpServerConfig } from "../core/config.ts";
+import { isRecord } from "../core/guards.ts";
 import {
   validateToolName,
   type ToolContext,
@@ -40,10 +41,6 @@ const MAX_STDERR_BYTES = 4096;
 const MAX_PROTOCOL_ERRORS = 3;
 
 type Json = Record<string, unknown>;
-
-function isRecord(x: unknown): x is Json {
-  return typeof x === "object" && x !== null && !Array.isArray(x);
-}
 
 class TimeoutError extends Error {
   ms: number;

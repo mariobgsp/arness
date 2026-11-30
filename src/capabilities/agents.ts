@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { AgentsConfig, ArnessConfig } from "../core/config.ts";
+import { isRecord } from "../core/guards.ts";
 import { runTurn } from "../core/loop.ts";
 import type { Session } from "../core/session.ts";
 import { estimateTokens } from "../core/tokens.ts";
@@ -31,10 +32,6 @@ export interface Role {
   tools: string[];
   body: string;
   meta: Record<string, unknown>;
-}
-
-function isRecord(x: unknown): x is Record<string, unknown> {
-  return typeof x === "object" && x !== null && !Array.isArray(x);
 }
 
 export function currentDepth(
