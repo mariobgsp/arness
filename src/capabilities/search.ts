@@ -8,6 +8,7 @@
  */
 
 import type { SearchConfig } from "../core/config.ts";
+import { isRecord } from "../core/guards.ts";
 import type {
   Tool,
   ToolContext,
@@ -57,10 +58,6 @@ const MAX_PARALLEL_FETCHES = 2;
 const ROBOTS_TIMEOUT_MS = 5000;
 const RETRY_WAIT_CAP_MS = 10_000;
 const USER_AGENT = "arness/0.x";
-
-function isRecord(x: unknown): x is Record<string, unknown> {
-  return typeof x === "object" && x !== null && !Array.isArray(x);
-}
 
 /** Disabled-until-key default: zero key, zero network, never a scrape. */
 export class NoKeyDisabledProvider implements SearchProvider {
@@ -599,7 +596,7 @@ export async function startSearchCapability(
           ctl.abort();
         };
         ctx.signal?.addEventListener("abort", onAbort, { once: true });
-        let results;
+        let results: SearchResult[];
         try {
           results = await Promise.race([
             provider.search(

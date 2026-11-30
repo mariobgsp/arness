@@ -29,6 +29,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 
 import type { LspConfig, LspServerConfig } from "../core/config.ts";
+import { isRecord } from "../core/guards.ts";
 import {
   type ToolContext,
   type ToolOutcome,
@@ -204,10 +205,6 @@ function clientCapabilities(): Record<string, unknown> {
 }
 
 type Json = Record<string, unknown>;
-
-function isRecord(x: unknown): x is Json {
-  return typeof x === "object" && x !== null && !Array.isArray(x);
-}
 
 class TimeoutError extends Error {
   ms: number;

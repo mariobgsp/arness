@@ -21,6 +21,7 @@ import {
   type ToolOutcome,
   type ToolRegistry,
 } from "../tools/registry.ts";
+import { isRecord } from "../core/guards.ts";
 import type { Session } from "../core/session.ts";
 
 export const STATUSES = ["pending", "in_progress", "completed"] as const;
@@ -54,10 +55,6 @@ const NOTE_KIND = "todo";
 
 function emptyState(): TodoState {
   return { items: [], nextId: 1 };
-}
-
-function isRecord(x: unknown): x is Record<string, unknown> {
-  return typeof x === "object" && x !== null && !Array.isArray(x);
 }
 
 /** A status the list can hold, or null if it is not one. */
