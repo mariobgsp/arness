@@ -381,6 +381,3 @@ export function registerPromptsTool(registry: ToolRegistry): void {
     },
   });
 }
-
-/** Exported for the tests, which check the two classes without a registry. */
-export const internals = { promptUnits, toolUnits, readOr, row };

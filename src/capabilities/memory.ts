@@ -39,7 +39,6 @@ export const MEMORY_TARGETS: readonly MemoryTarget[] = ["memory", "user"];
 
 /** Locked caps (CONTEXT.md): environment/conventions vs. who the user is. */
 export const MEMORY_CHAR_CAP = 2200;
-export const USER_CHAR_CAP = 1375;
 
 /** Per-turn failure cap: a stubborn model must not be able to loop on refusals. */
 export const MEMORY_MAX_FAILURES = 3;
