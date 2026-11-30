@@ -23,7 +23,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { isEvent, readNum, readStr, type Event } from "../core/events.ts";
+import { readNum, readStr, type Event } from "../core/events.ts";
 
 /** Bumping this invalidates every index; `reindex` is the only migration. */
 export const SCHEMA_VERSION = 1;
@@ -613,13 +613,4 @@ export function indexPath(stateDir: string): string {
 
 export function openIndex(stateDir: string): DerivedIndex {
   return new DerivedIndex(indexPath(stateDir));
-}
-
-/** Filter a raw log read down to real events, so a torn or foreign line never
- *  reaches the index. `readEvents` is already tolerant; this is belt and
- *  braces for callers that read the file themselves. */
-export function toEvents(raw: readonly unknown[]): Event[] {
-  const out: Event[] = [];
-  for (const r of raw) if (isEvent(r)) out.push(r);
-  return out;
 }

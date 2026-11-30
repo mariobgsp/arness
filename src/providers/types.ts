@@ -108,20 +108,3 @@ export function emptyUsage(): Usage {
     reasoning: 0,
   };
 }
-
-export function emptyStreamResult(): StreamResult {
-  return {
-    content: "",
-    reasoning: "",
-    toolCalls: [],
-    usage: null,
-    stopReason: "",
-    model: null,
-    firstTokenAt: null,
-    firstTokenKind: null,
-    deltas: 0,
-    chars: 0,
-    terminated: false,
-    aborted: false,
-  };
-}

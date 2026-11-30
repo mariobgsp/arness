@@ -4,6 +4,7 @@
  * disables (runtime) the owner and never breaks a turn.
  */
 
+import type { Dirent } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -165,7 +166,7 @@ export class ExtensionLoader {
   async #scan(): Promise<{ dir: string; name: string }[]> {
     const out: { dir: string; name: string }[] = [];
     for (const root of [this.#opts.bundledDir, this.#opts.userDir]) {
-      let entries;
+      let entries: Dirent[];
       try {
         entries = await readdir(root, { withFileTypes: true });
       } catch {
@@ -266,8 +267,4 @@ export class ExtensionLoader {
   #warn(msg: string): void {
     this.#opts.log(`[ext] ${msg}`);
   }
-}
-
-export function createRegistry(): ToolRegistry {
-  return new ToolRegistry();
 }
